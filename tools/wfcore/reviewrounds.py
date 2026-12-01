@@ -240,6 +240,10 @@ def attach(project: Path, scope: str, report: Path, *, revalidation: bool = Fals
 
 def close(project: Path, scope: str, changes: list, kept: list, unresolved: int = 0, author_decisions: dict | None = None, resolutions: dict | None = None) -> dict:
     record = latest(project, scope)
+    # Idempotent recovery if a prior run wrote closed_at before summary() finished
+    if record and record.get("closed_at") and record.get("report") and not (project / SCOPES[scope][3]).is_file():
+        summary(project, record)
+        return record
     if not record or record.get("closed_at") or not record.get("report"):
         raise ValueError("attach the actual independent report before closing an open round")
     report = record["report"]
@@ -278,8 +282,8 @@ def close(project: Path, scope: str, changes: list, kept: list, unresolved: int 
     from .determinism import content_sha256
     record.update(after=current, closed_at=now(), changes=changes, kept=kept, unresolved=unresolved, author_decisions=author_decisions or {}, finding_resolutions=resolutions or {},
                   container_inputs={rel: content_sha256(project / rel) for rel in current})
-    save(project, record)
     summary(project, record)
+    save(project, record)
     return record
 
 
@@ -331,7 +335,9 @@ def summary(project: Path, record: dict) -> None:
     # This is the concise current handoff. Complete prior rounds remain in .wf, not chat.
     for heading, body in zip(headings, content):
         lines += [f"## {heading}", "", body, ""]
-    (project / SCOPES[scope][3]).write_text("\n".join(lines), encoding="utf-8")
+    out_path = project / SCOPES[scope][3]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def approved(project: Path, scope: str) -> dict:

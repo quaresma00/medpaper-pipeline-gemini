@@ -2139,6 +2139,230 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertTrue(any(d.startswith(f"BMJ_Open_{local_today}_") for d in release_dirs))
             self.assertTrue(any(d.startswith(f"Annals_of_Internal_Medicine_{local_today}_") for d in release_dirs))
 
+    def test_17_s11b_rework_deadlock_multipage_previews_unicode_dashes_r_utf8_and_prewrite_close(self) -> None:
+        """Verify all 5 workflow engine bug fixes: S11b rework future-stage barrier, multi-page table previews, en-dash/cutoff claims, R UTF-8 on Windows, and atomic prewrite close."""
+        from figures import render_r
+        from tables import render_preview
+        from tables.threeline import write_table
+        from wfcore import claims, registry, reviewrounds, revision
+        from wfcore.checks.numbers import NUM_RE, _scrub
+        from wfcore.packagefreeze import _sha256
+        from wfcore.state import State
+
+        pipe = registry.load()
+        s11b_idx = pipe.stage("S11b_prewrite_review").index
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in (
+                "01_protocol",
+                "03_analysis/code",
+                "03_analysis/results",
+                "04_tables/main",
+                "04_tables/previews",
+                "05_figures/code",
+                "05_figures/out",
+                "07_manuscript",
+                ".wf",
+            ):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            # Intentionally DO NOT create 04_displays/ so Bug 5 missing-parent-dir is exercised!
+            self.assertFalse((proj / "04_displays").exists())
+
+            st = State(proj, ".wf").create("medpaper", "1.32.0", "S11b_prewrite_review")
+
+            # --- Bug 1 & Bug 2 verification ---
+            (proj / "03_analysis/code/run.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (proj / "03_analysis/results/summary.json").write_text(
+                json.dumps({
+                    "wave_res": {
+                        "context": {
+                            "outcome": "Systolic blood pressure",
+                            "population": "Adult cohort",
+                            "comparison": "2021-2023 survey period",
+                            "model": "Descriptive mean",
+                            "timepoint": "2021-2023",
+                            "unit": "mmHg",
+                            "denominator": "1248 participants",
+                        },
+                        "values": {"mean": 128.4, "sd": 14.2, "n": 1248},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (proj / "01_protocol/study_facts.json").write_text(
+                json.dumps({
+                    "numeric_facts": {
+                        "f_sbp": {
+                            "source": "03_analysis/results/summary.json",
+                            "pointer": "/wave_res",
+                            "context": {
+                                "outcome": "Systolic blood pressure",
+                                "population": "Adult cohort",
+                                "comparison": "2021-2023 survey period",
+                                "model": "Descriptive mean",
+                                "timepoint": "2021-2023",
+                                "unit": "mmHg",
+                                "denominator": "1248 participants",
+                            },
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            tbl_path = proj / "04_tables/main/Table_1.xlsx"
+            write_table(
+                tbl_path,
+                sheet="Table 1",
+                title="Table 1. Cohort characteristics across 2021\u20132023.",
+                header=["Baseline characteristic", "2021\u20132023"],
+                rows=[["Systolic blood pressure, mmHg", "128.4 (14.2)"]],
+                footnotes=["Values are mean (SD)."],
+            )
+            (proj / "04_tables/manifest.json").write_text(
+                json.dumps({"tables": [{"id": "Table 1", "file": "04_tables/main/Table_1.xlsx", "sheet": "Table 1", "source_results": ["03_analysis/results/summary.json"]}]}),
+                encoding="utf-8",
+            )
+            (proj / "04_tables/table_captions.md").write_text("# Table captions\n\n## Table 1\n\nCohort characteristics.\n", encoding="utf-8")
+            (proj / "05_figures/legends.md").write_text("# Figure legends\n\n## Figure 1\n\nCohort overview across survey periods.\n", encoding="utf-8")
+            (proj / "01_protocol/artifact_plan.json").write_text(
+                json.dumps({
+                    "main_tables": [{"id": "Table 1", "sheet": "Table 1", "file": "04_tables/main/Table_1.xlsx", "title": "Table 1.", "content": "SBP", "source_results": ["03_analysis/results/summary.json"]}],
+                    "main_figures": [{
+                        "id": "Figure 1",
+                        "title": "Figure 1.",
+                        "content": "Trend",
+                        "file": "05_figures/out/Figure1.png",
+                        "pdf": "05_figures/out/Figure1.pdf",
+                        "script": "05_figures/code/fig1.R",
+                        "renderer": "R",
+                        "width": "single",
+                        "archetype": "other",
+                        "archetype_rationale": "Simple trend panel for UTF-8 R parse verification.",
+                        "source_results": ["03_analysis/results/summary.json"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+
+            # Seed an old 3-page preview set (Table_1.png, Table_1_p2.png, Table_1_p3.png) before revision snapshot
+            for p_name in ("Table_1.png", "Table_1_p2.png", "Table_1_p3.png"):
+                (proj / "04_tables/previews" / p_name).write_bytes(b"old-png")
+
+            base_snap = revision.snapshot(proj)
+            rev_doc = {
+                "round_id": "R001",
+                "schema_version": 2,
+                "status": "active",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": base_snap,
+                "items": [{
+                    "id": "fix_1",
+                    "kind": "tables",
+                    "change_type": "scientific",
+                    "owning_stage": "S05_analysis",
+                    "affected_sources": [
+                        "03_analysis/code/run.py",
+                        "04_tables/table_captions.md",
+                        "05_figures/legends.md",
+                    ],
+                }],
+            }
+            revision.plan_scope(proj, pipe, rev_doc)
+
+            # Bug 1 assertions: NO S22_polish, S23_package, S17_assemble, or any stage >= S11b!
+            self.assertNotIn("S22_polish", rev_doc["validation_stages"])
+            self.assertNotIn("S23_package", rev_doc["validation_stages"])
+            self.assertNotIn("S17_assemble", rev_doc["validation_stages"])
+            for sid in rev_doc["validation_stages"]:
+                self.assertLess(pipe.stage(sid).index, s11b_idx, msg=f"Future stage {sid} leaked into S11b rework!")
+            self.assertFalse(any(r.startswith("08_submission/") for r in rev_doc["rebuild_files"]))
+
+            # Bug 2 assertions: render_preview cleans stale Table_1_p3.png & newly created/modified Table_1_p2.png causes ZERO scope_problems
+            render_preview.render_all(proj, engine="python")
+            self.assertFalse((proj / "04_tables/previews/Table_1_p3.png").exists(), "Stale _p3.png was not cleaned!")
+            # Simulate a 2-page render creating a fresh Table_1_p2.png
+            (proj / "04_tables/previews/Table_1_p2.png").write_bytes(b"fresh-page-2")
+            self.assertEqual(revision.scope_problems(proj, rev_doc), [])
+
+            # --- Bug 3 verification: Unicode en-dash header ("2021–2023") matches ASCII fact timepoint ("2021-2023") + year/age-cutoff scrub ---
+            (proj / "07_manuscript/claim_bindings.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "claims": [{
+                        "path": "04_tables/main/Table_1.xlsx",
+                        "sheet": "Table 1",
+                        "cell": "B3",
+                        "label_cells": ["A3"],
+                        "text": "128.4 (14.2)",
+                        "fact_ids": ["f_sbp"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(claims.validate_tables(proj, [tbl_path]), [])
+
+            scrubbed_ann = _scrub("Pooled 2018 & 2021\u20132023 waves in adults aged \u226545 years (n = 1,248)")
+            self.assertEqual(NUM_RE.findall(scrubbed_ann), ["1248"])
+
+            # --- Bug 4 verification: Windows Rscript UTF-8 named vector with \u2013 and literal UTF-8 under options(warn=2) ---
+            rscript = shutil.which("Rscript")
+            if rscript:
+                fig_r = proj / "05_figures/code/fig1.R"
+                fig_r.write_text(
+                    'source(file.path(Sys.getenv("MEDPAPER_ROOT"), "tools/figures/r_style.R"))\n'
+                    'd <- medpaper_result("03_analysis/results/summary.json")\n'
+                    'pal <- c("2021\\u20132023" = "#009E73", "Baseline" = "#0072B2")\n'
+                    'df <- data.frame(period = c("Baseline", "2021\\u20132023"), sbp = c(125.0, d$wave_res$values$mean))\n'
+                    'p <- ggplot2::ggplot(df, ggplot2::aes(x = period, y = sbp, colour = period, group = 1)) +\n'
+                    '  ggplot2::geom_point(size = 2) + ggplot2::geom_line(linewidth = 0.5) +\n'
+                    '  ggplot2::scale_colour_manual(values = pal) +\n'
+                    '  ggplot2::labs(x = "Survey period (2021\u20132023)", y = "Systolic BP (\u226545 years, mmHg)") +\n'
+                    '  medpaper_theme()\n'
+                    'medpaper_save(p, "05_figures/out/Figure1", width = "single", height_mm = 70)\n',
+                    encoding="utf-8",
+                )
+                st.data["current"] = "S11_figures"
+                st.save()
+                res_fig = render_r.render(proj, "Figure 1")
+                self.assertTrue(Path(res_fig["png"]).is_file())
+                self.assertTrue(Path(res_fig["pdf"]).is_file())
+
+            # --- Bug 5 verification: reviewrounds.close("prewrite") auto-creates 04_displays/ & recovers half-closed round ---
+            st.data["current"] = "S11b_prewrite_review"
+            st.save()
+            rnd = reviewrounds.start(proj, "prewrite")
+            rep_file = Path(td) / "prewrite_indep_report.md"
+            inv_json = json.dumps({
+                "reviewed_artifacts": rnd["reviewed_artifacts"],
+                "finding_inventory_complete": True,
+                "section_verdicts": {
+                    "Statistical methods & results rigor": "no_actionable_findings",
+                    "SCIE Original Article sufficiency": "no_actionable_findings",
+                    "Display clarity & medical language": "no_actionable_findings",
+                },
+                "findings": [],
+            })
+            rep_md = (
+                "# Pre-writing Independent Review\n\n"
+                f"Round ID: {rnd['id']}\n\n"
+                f"```json\n{inv_json}\n```\n\n"
+                "## Statistical methods & results rigor\n\nMethods and estimators are sound across waves with appropriate variance handling and complete denominators.\n\n"
+                "## SCIE Original Article sufficiency\n\nSample size and precision support Original Article publication without stop-loss concerns or missing comparisons.\n\n"
+                "## Display clarity & medical language\n\nClinical labels, abbreviations, and visual hierarchy conform to peer-reviewed medical display standards.\n"
+            )
+            rep_file.write_text(rep_md, encoding="utf-8")
+            reviewrounds.attach(proj, "prewrite", rep_file)
+            closed_rec = reviewrounds.close(proj, "prewrite", changes=[], kept=[], unresolved=0, resolutions={})
+            self.assertTrue((proj / "04_displays/prewrite_review.md").is_file())
+            self.assertIsNotNone(closed_rec.get("closed_at"))
+
+            # Simulate legacy half-closed state (closed_at saved, but 04_displays/prewrite_review.md missing) -> idempotent recovery!
+            (proj / "04_displays/prewrite_review.md").unlink()
+            recovered = reviewrounds.close(proj, "prewrite", changes=[], kept=[], unresolved=0, resolutions={})
+            self.assertEqual(recovered["id"], rnd["id"])
+            self.assertTrue((proj / "04_displays/prewrite_review.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

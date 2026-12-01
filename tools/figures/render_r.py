@@ -103,10 +103,15 @@ def _render(project, figure_id, timeout=180):
         else:
             env.pop("RENV_PROJECT", None)
         if os.name == "nt":
-            env.update({"LC_ALL": "C", "LANG": "C"})
-        expression = ("local({ a <- Sys.getenv('MEDPAPER_RENV_ACTIVATE'); "
-                      "if(nzchar(a)) source(a, local=.GlobalEnv); options(warn=2); "
-                      "sys.source(Sys.getenv('MEDPAPER_FIGURE_SCRIPT'), envir=.GlobalEnv) })")
+            # Keep English diagnostics without downgrading R 4.2+ UTF-8 runtime to 7-bit ASCII ("C").
+            env["LANGUAGE"] = "en"
+            for bad_loc in ("LC_ALL", "LC_CTYPE", "LANG"):
+                if str(env.get(bad_loc, "")).strip().upper() in {"C", "POSIX"}:
+                    env.pop(bad_loc, None)
+        expression = ("local({ try(Sys.setlocale('LC_CTYPE', '.UTF-8'), silent=TRUE); "
+                      "a <- Sys.getenv('MEDPAPER_RENV_ACTIVATE'); "
+                      "if(nzchar(a)) source(a, local=.GlobalEnv, encoding='UTF-8'); options(warn=2); "
+                      "eval(parse(file=Sys.getenv('MEDPAPER_FIGURE_SCRIPT'), encoding='UTF-8'), envir=.GlobalEnv) })")
         from wfcore.execution import run_logged
         process = run_logged([rscript,"--vanilla","--encoding=UTF-8","-e",expression],
                              project=project,cwd=ROOT,env=env,timeout=timeout)

@@ -566,6 +566,13 @@ def render_all(
             finally:
                 wb.close()
 
+        # Remove stale trailing multi-page previews when a table shrinks (e.g. 3 pages -> 2 pages)
+        written_resolved = {p.resolve() for p in written_pages}
+        for stale_page in out_base.parent.glob(f"{out_base.stem}_p*.png"):
+            if re.fullmatch(rf"{re.escape(out_base.stem)}_p[2-9]\d*\.png", stale_page.name):
+                if stale_page.resolve() not in written_resolved:
+                    stale_page.unlink(missing_ok=True)
+
         rel_pages = [p.relative_to(project).as_posix() for p in written_pages]
         blocking = [c for c in layout_checks if not c["ok"] and c["severity"] == "fail"]
         rendered_by_idx[idx] = {

@@ -76,16 +76,29 @@ def closure(project: Path, changed: list[str], *, change_type: str = "scientific
     link("01_protocol/artifact_plan.json", "05_figures/legends.md")
     link("01_protocol/artifact_plan.json", "04_tables/table_captions.md")
     link("01_protocol/artifact_plan.json", "01_protocol/display_review.json")
+    def _link_table_previews(xlsx_rel: str | None, raw_id: str | None) -> None:
+        if not xlsx_rel:
+            return
+        link(xlsx_rel, "04_tables/qc/table_qc_report.json")
+        tid = re.sub(r"[^A-Za-z0-9]+", "_", str(raw_id or Path(xlsx_rel).stem).strip()).strip("_")
+        if not tid:
+            return
+        link(xlsx_rel, f"04_tables/previews/{tid}.png")
+        prev_dir = project / "04_tables/previews"
+        if prev_dir.is_dir():
+            for extra_p in prev_dir.glob(f"{tid}_p*.png"):
+                link(xlsx_rel, extra_p.relative_to(project).as_posix())
+
+    for group in ("main_tables", "supp_tables"):
+        for entry in plan.get(group, []):
+            _link_table_previews(entry.get("file"), entry.get("id") or entry.get("sheet"))
+
     table_manifest = read("04_tables/manifest.json")
     for entry in table_manifest.get("tables", []):
         builders = [entry["script"]] if entry.get("script") else [entry.get("built_by", table_manifest.get("built_by"))]
         for source in [*entry.get("source_results", []), *builders]:
             link(source, entry.get("file"))
-        if entry.get("file"):
-            link(entry.get("file"), "04_tables/qc/table_qc_report.json")
-            tid = re.sub(r"[^A-Za-z0-9]+", "_", str(entry.get("id") or Path(entry["file"]).stem).strip()).strip("_")
-            if tid:
-                link(entry.get("file"), f"04_tables/previews/{tid}.png")
+        _link_table_previews(entry.get("file"), entry.get("id"))
     producer_scripts = set()
     for path in results:
         rel = path.relative_to(project).as_posix()

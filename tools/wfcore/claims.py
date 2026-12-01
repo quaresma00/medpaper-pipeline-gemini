@@ -212,6 +212,13 @@ def figure_bindings(project: Path, rel: str = "05_figures/out") -> list[dict]:
     return rows
 
 
+_DASH_CHARS_RE = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2212]")
+
+
+def _norm_dashes(text: str) -> str:
+    return _DASH_CHARS_RE.sub("-", str(text or ""))
+
+
 def claim_values(claim, catalog, label_text):
     from .checks.numbers import _walk
     strings = set()
@@ -219,6 +226,7 @@ def claim_values(claim, catalog, label_text):
     ids = claim.get("fact_ids", [])
     if not isinstance(ids, list) or not ids:
         raise ValueError("claim has no fact_ids")
+    norm_label_text = _norm_dashes(label_text).casefold()
     for key in ids:
         fact = catalog[key]
         # Require the source's actual outcome label, not an unrelated endpoint sharing a number.
@@ -226,7 +234,7 @@ def claim_values(claim, catalog, label_text):
         label = fact["context"]["outcome"]
         if claim.get("_project") is not None:
             label = clinical_label(label, claim["_project"])
-        if label.casefold() not in label_text.casefold():
+        if _norm_dashes(label).casefold() not in norm_label_text:
             raise ValueError(f"{key}: outcome label {label!r} missing from the bound text/label cells")
         _walk(fact["values"], strings)
         for name, value in fact["values"].items():
@@ -289,8 +297,8 @@ def _clinical_shorthand_matches(expected: str, snippet: str) -> bool:
 
 
 def _phrase(value, text):
-    value = re.sub(r"\s+", " ", value).strip()
-    text = re.sub(r"\s+", " ", text)
+    value = re.sub(r"\s+", " ", _norm_dashes(value)).strip()
+    text = re.sub(r"\s+", " ", _norm_dashes(text))
     return bool(value and re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.I))
 
 

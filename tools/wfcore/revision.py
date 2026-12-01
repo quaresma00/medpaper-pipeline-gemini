@@ -114,6 +114,16 @@ def permits(project: Path, stage: str) -> bool:
                 and stage in revision.get("validation_stages", []))
 
 
+_MULTIPAGE_TABLE_PREVIEW_RE = __import__("re").compile(r"^(04_tables/previews/.+)_p[2-9]\d*\.png$")
+
+
+def _is_allowed_multipage_table_preview(rel: str, allowed: set[str]) -> bool:
+    m = _MULTIPAGE_TABLE_PREVIEW_RE.match(rel)
+    if not m:
+        return False
+    return f"{m.group(1)}.png" in allowed or "04_tables/qc/table_qc_report.json" in allowed
+
+
 def guard_outputs(project: Path, outputs: list[Path]) -> None:
     revision = active(project)
     if not revision:
@@ -128,7 +138,7 @@ def guard_outputs(project: Path, outputs: list[Path]) -> None:
             rel = path.resolve().relative_to(project.resolve()).as_posix()
         except ValueError as exc:
             raise ValueError("revision output leaves the project") from exc
-        if rel not in allowed:
+        if rel not in allowed and not _is_allowed_multipage_table_preview(rel, allowed):
             raise ValueError(f"out-of-scope build: {rel}; declare its dependency before writing")
 
 
@@ -139,7 +149,7 @@ def scope_problems(project: Path, revision: dict, files: dict | None = None) -> 
     # Only renewable source receipts/cache and backstage QC can be control maintenance.
     # Manuscripts, results, scripts, figures and tables are never exempt.
     def maintenance(rel):
-        if renewable(rel):
+        if renewable(rel) or _is_allowed_multipage_table_preview(rel, allowed):
             return True
         # A new journal may preserve the old integration/bundle, but only as byte-identical
         # new archive files. Existing archived attempts are never mutable control records.
@@ -168,9 +178,14 @@ def plan_scope(project: Path, pipeline, revision: dict) -> None:
                        not rel.startswith(("08_submission/releases/", "08_submission/journal_archives/")))
         rebuild.update(output for sid in ("S20_journal", "S21_authors", "S22_polish", "S23_package")
                        for output in pipeline.stage(sid).outputs if output.startswith("08_submission/"))
-    # Never automatically rewrite a journal layer while scientific approval is pending.
-    if revision["review_stage"] == "S19_human_review":
+    review_stage = revision["review_stage"]
+    review_index = pipeline.stage(review_stage).index
+    # Never automatically rewrite a journal layer while scientific or pre-writing approval is pending.
+    if review_stage in {"S11b_prewrite_review", "S19_human_review"}:
         rebuild = {r for r in rebuild if not r.startswith("08_submission/")}
+    if review_stage == "S11b_prewrite_review":
+        # Before drafting (S11b), prose chapters do not exist yet; only table/figure claim_bindings.json is active.
+        rebuild = {r for r in rebuild if not r.startswith("07_manuscript/") or r == "07_manuscript/claim_bindings.json"}
     stages = {item["owning_stage"] for item in revision["items"]}
     if any(r.startswith("03_analysis/") or r in {"01_protocol/protocol_final.md", "01_protocol/analysis_contract.json"} for r in sources):
         stages.add("S06_protocol_final")
@@ -184,8 +199,6 @@ def plan_scope(project: Path, pipeline, revision: dict) -> None:
         stages.add("S23_package")
     if set(rebuild) & {"08_submission/integration/full_manuscript.md", "08_submission/integration/supplementary_methods.md"}:
         stages.add("S22_polish")
-    review_stage = revision["review_stage"]
-    review_index = pipeline.stage(review_stage).index
     for stage in pipeline.stages:
         if stage.id in {"S11b_prewrite_review", "S18_independent_review", "S19_human_review", "S24_package_human_review", "S25_submission_audit"}:
             continue
@@ -202,8 +215,11 @@ def plan_scope(project: Path, pipeline, revision: dict) -> None:
         stages.add("S18_independent_review")
         if any(r.startswith(("04_tables/", "05_figures/", "03_analysis/results/")) for r in rebuild):
             stages.add("S12_reconcile")
-    stages.discard(review_stage)
-    stages.update(revision.get("extra_validation_stages", []))
+    # Hard invariant: never pull unreached future stages (>= review_index) into validation_stages.
+    stages = {sid for sid in stages if pipeline.stage(sid).index < review_index}
+    for extra_sid in revision.get("extra_validation_stages", []):
+        if pipeline.stage(extra_sid).index <= review_index and extra_sid != review_stage:
+            stages.add(extra_sid)
     # A copyedit owned by S19 still uses content checks, not S19's approval lifecycle.
     checks = []
     for sid in sorted(stages, key=lambda s: pipeline.stage(s).index):

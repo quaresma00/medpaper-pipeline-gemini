@@ -151,7 +151,40 @@ def _scrub(text: str, *, table_non_result: bool = False) -> str:
     text = re.sub(r"\b[A-Za-z][A-Za-z0-9]*-\d+[A-Za-z]?\b", " ", text)  # codes, not measurements
     text = re.sub(r"^\s*#{1,6}\s.*$", " ", text, flags=re.M)
     text = re.sub(r"(?<![\d.])(?:80|85|90|95|97\.5|98|99)%\s*(?:CI|confidence\s+intervals?)\b", "CI", text, flags=re.I)
+    # Calendar year ranges and compound survey/cohort year lists (e.g. "2018 & 2021–2023", "waves 2015, 2018, and 2020")
+    text = re.sub(
+        r"\b(?:19|20)\d{2}(?:\s*(?:[-\u2013/]|to)\s*(?:19|20)?\d{2})?"
+        r"(?:\s*(?:,|&|and|or)\s*(?:19|20)\d{2}(?:\s*(?:[-\u2013/]|to)\s*(?:19|20)?\d{2})?)+\b",
+        " ",
+        text,
+        flags=re.I,
+    )
     text = re.sub(r"\b(19|20)\d{2}\s*[-\u2013]\s*(19|20)?\d{2}\b", " ", text)  # not scrubbed values
+    text = re.sub(
+        r"\b(?:waves?|surveys?|cycles?|years?|cohorts?|calendar\s+years?|baseline\s+in|enrolled\s+in|conducted\s+in)\s+(?:19|20)\d{2}\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    # Eligibility / demographic cutoff modifiers (e.g. "aged ≥45 years", "age >= 60 yr", "≥18 years of age")
+    text = re.sub(
+        r"\b(?:aged|age)\s*(?:<=|>=|<|>|≤|≥)\s*\d+(?:\s*(?:years?|yrs?|yr|y|months?|mos?|days?))?\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"\baged\s+\d+\s*(?:[-\u2013]|to)\s*\d+\s*(?:years?|yrs?|yr|y)\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?:<=|>=|<|>|≤|≥)\s*\d+\s*(?:years?|yrs?)\s+(?:old|of\s+age)\b",
+        " ",
+        text,
+        flags=re.I,
+    )
     # Universal biomedical versioning, formal classification/registry codes, standard clinical units/stagings, and hyphenated attributive windows.
     text = re.sub(r"\b(?:version|ver\.?|v)\s*\d+(?:\.\d+)+\b", " ", text, flags=re.I)
     text = re.sub(r"\b1\.73\s*m(?:²|2|\^2)\b", " ", text, flags=re.I)
