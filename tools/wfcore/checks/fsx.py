@@ -39,14 +39,27 @@ def outputs_exist(ctx: Ctx) -> Result:
     return Result(True, "outputs_exist", detail)
 
 
+def _earlier_or_done_outputs(ctx: Ctx) -> set[str]:
+    """Outputs legitimately declared by earlier, active, or already-completed stages."""
+    return {
+        rel
+        for st in ctx.pipeline.stages
+        if st.index <= ctx.stage.index or ctx.state.is_done(st.id) or ctx.state.stage_info(st.id).get("completed_at")
+        for rel in st.outputs
+    }
+
+
 @check("no_future_artifacts")
 def no_future_artifacts(ctx: Ctx) -> Result:
     """Enforce 'one thing at a time': later stages' outputs must not exist yet."""
+    legit = _earlier_or_done_outputs(ctx)
     offenders = []
     for st in ctx.pipeline.stages_after(ctx.stage.id):
         if ctx.state.is_done(st.id) or ctx.state.stage_info(st.id).get("completed_at"):
             continue
         for rel in st.outputs:
+            if rel in legit:
+                continue
             if ctx.p(rel).exists():
                 offenders.append(f"{rel} (belongs to {st.id})")
     if offenders:
@@ -64,6 +77,7 @@ def single_section_written(ctx: Ctx) -> Result:
     """A manuscript stage may add only its own declared manuscript file(s)."""
     if ctx.stage.id != ctx.state.current and (ctx.state.is_done(ctx.stage.id) or ctx.state.stage_info(ctx.stage.id).get("completed_at")):
         return Result(True,"single_section_written","historical completed stage: later manuscript files are legitimate; owner content checks still execute")
+    legit = _earlier_or_done_outputs(ctx)
     manuscript_stages = [
         s for s in ctx.pipeline.stages
         if any(o.startswith("07_manuscript/") and o.endswith(".md") for o in s.outputs)
@@ -74,7 +88,9 @@ def single_section_written(ctx: Ctx) -> Result:
                 ctx.state.stage_info(st.id).get("completed_at")):
             continue
         for rel in st.outputs:
-            if rel.startswith("07_manuscript/") and ctx.p(rel).exists():
+            if rel in legit:
+                continue
+            if rel.startswith("07_manuscript/") and rel.endswith(".md") and ctx.p(rel).exists():
                 unexpected.append(f"{rel} (stage {st.id})")
     if unexpected:
         return Result(

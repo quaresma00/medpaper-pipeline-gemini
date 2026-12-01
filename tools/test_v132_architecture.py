@@ -2363,6 +2363,264 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertEqual(recovered["id"], rnd["id"])
             self.assertTrue((proj / "04_displays/prewrite_review.md").is_file())
 
+    def test_18_cross_round_deleted_artifacts_and_shared_stage_outputs(self) -> None:
+        """Universal cross-round deletion/recreation state machine (Bug 6) and shared cumulative stage outputs in S08 (Bug 7)."""
+        import argparse
+        import rework
+        from wfcore import registry, revision
+        from wfcore.checks import Ctx
+        from wfcore.checks.fsx import no_future_artifacts, single_section_written
+        from wfcore.checks.revisions import revision_rounds_closed
+        from wfcore.packagefreeze import _sha256
+        from wfcore.state import State
+
+        pipe = registry.load()
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in (
+                "01_protocol",
+                "04_tables/main",
+                "04_tables/supp",
+                "04_tables/previews",
+                "04_tables/qc",
+                "05_figures",
+                "07_manuscript",
+                ".wf/revisions",
+            ):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+
+            st = State(proj, ".wf").create("medpaper", "1.32.0", "S11b_prewrite_review")
+
+            # --- Part A: Cross-round artifact creation -> legitimate deletion -> unrelated round -> tampering guards -> recreation ---
+            t_main = proj / "04_tables/main/Table_1.xlsx"
+            t_supp = proj / "04_tables/supp/Table_S2.xlsx"
+            p_p1 = proj / "04_tables/previews/Table_1.png"
+            p_p3 = proj / "04_tables/previews/Table_1_p3.png"
+            legends = proj / "05_figures/legends.md"
+            t_main.write_bytes(b"main-v1")
+            t_supp.write_bytes(b"supp-v1")
+            p_p1.write_bytes(b"page1-v1")
+            p_p3.write_bytes(b"page3-v1")
+            legends.write_text("# Figure legends\n\n## Figure 1\n\nInitial legend.\n", encoding="utf-8")
+
+            # Round R001: creates/modifies Table_S2.xlsx and Table_1_p3.png
+            r1 = {
+                "schema_version": 2,
+                "round_id": "R001",
+                "status": "complete",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": {},
+                "allowed_files": [
+                    "04_tables/main/Table_1.xlsx",
+                    "04_tables/supp/Table_S2.xlsx",
+                    "04_tables/previews/Table_1.png",
+                ],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-r1",
+                    "results": [{"check": "revision_scope_unchanged", "ok": True}],
+                    "artifact_hashes": {
+                        "04_tables/main/Table_1.xlsx": _sha256(t_main),
+                        "04_tables/supp/Table_S2.xlsx": _sha256(t_supp),
+                        "04_tables/previews/Table_1.png": _sha256(p_p1),
+                        "04_tables/previews/Table_1_p3.png": _sha256(p_p3),
+                    },
+                },
+                "items": [{
+                    "id": "R001-01",
+                    "status": "done",
+                    "validated_by": ["tables_threeline"],
+                    "changed_files": [
+                        {"path": "04_tables/main/Table_1.xlsx", "sha256": _sha256(t_main)},
+                        {"path": "04_tables/supp/Table_S2.xlsx", "sha256": _sha256(t_supp)},
+                        {"path": "04_tables/previews/Table_1_p3.png", "sha256": _sha256(p_p3)},
+                    ],
+                }],
+            }
+            (proj / ".wf/revisions/R001.json").write_text(json.dumps(r1, indent=2), encoding="utf-8")
+            ctx_s11b = Ctx(pipe, st, proj, pipe.stage("S11b_prewrite_review"), {"check": "revision_rounds_closed"})
+            self.assertTrue(revision_rounds_closed(ctx_s11b).ok)
+
+            # Round R002: legitimately removes redundant Table_S2.xlsx (explicitly in allowed_files) AND
+            # orphan page Table_1_p3.png (via dynamic multipage preview scope).
+            # First test rework.py _cmd_mark --auto-changed to verify downstream deletions are auto-recorded!
+            r2_base = revision.snapshot(proj)
+            t_main.write_bytes(b"main-v2-compact")
+            p_p1.write_bytes(b"page1-v2-compact")
+            t_supp.unlink()
+            p_p3.unlink()
+
+            st.data["active_revision_round"] = "R002"
+            st.save()
+            r2_active = {
+                "schema_version": 2,
+                "round_id": "R002",
+                "status": "active",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": r2_base,
+                "allowed_files": [
+                    "04_tables/main/Table_1.xlsx",
+                    "04_tables/supp/Table_S2.xlsx",
+                    "04_tables/previews/Table_1.png",
+                ],
+                "items": [{
+                    "id": "R002-01",
+                    "kind": "tables",
+                    "change_type": "layout",
+                    "owning_stage": "S10_tables",
+                    "affected_sources": ["04_tables/main/Table_1.xlsx"],
+                    "acceptance_criteria": ["Compact layout without orphan pages"],
+                    "status": "pending",
+                    "changed_files": [],
+                    "validated_by": [],
+                }],
+            }
+            (proj / ".wf/revisions/R002.json").write_text(json.dumps(r2_active, indent=2), encoding="utf-8")
+            mark_args = argparse.Namespace(
+                item="R002-01",
+                summary="Merged redundant supplementary table and eliminated orphan third preview page.",
+                validated_by=["tables_threeline"],
+                changed_file=[],
+                checked_file=[],
+                deleted_file=[],
+                auto_changed=True,
+            )
+            self.assertEqual(rework._cmd_mark(mark_args, proj, st), 0)
+            r2_marked = json.loads((proj / ".wf/revisions/R002.json").read_text(encoding="utf-8"))
+            del_paths = sorted(
+                x["path"] for x in r2_marked["items"][0]["changed_files"] if x.get("deleted")
+            )
+            self.assertEqual(
+                del_paths,
+                ["04_tables/previews/Table_1_p3.png", "04_tables/supp/Table_S2.xlsx"],
+            )
+
+            # Also verify backward compatibility with ALREADY-CLOSED historical R002.json where
+            # item.changed_files did NOT list deleted downstream files (only validation.artifact_hashes omitted them)!
+            r2_legacy_closed = {
+                "schema_version": 2,
+                "round_id": "R002",
+                "status": "complete",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": r2_base,
+                "allowed_files": [
+                    "04_tables/main/Table_1.xlsx",
+                    "04_tables/supp/Table_S2.xlsx",
+                    "04_tables/previews/Table_1.png",
+                ],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-r2",
+                    "results": [{"check": "revision_scope_unchanged", "ok": True}],
+                    "artifact_hashes": {
+                        "04_tables/main/Table_1.xlsx": _sha256(t_main),
+                        "04_tables/previews/Table_1.png": _sha256(p_p1),
+                    },
+                },
+                "items": [{
+                    "id": "R002-01",
+                    "status": "done",
+                    "validated_by": ["tables_threeline"],
+                    "changed_files": [{"path": "04_tables/main/Table_1.xlsx", "sha256": _sha256(t_main)}],
+                }],
+            }
+            (proj / ".wf/revisions/R002.json").write_text(json.dumps(r2_legacy_closed, indent=2), encoding="utf-8")
+            st.data.pop("active_revision_round", None)
+            st.save()
+            res_after_r2 = revision_rounds_closed(ctx_s11b)
+            self.assertTrue(res_after_r2.ok, msg=res_after_r2.detail)
+
+            # Round R003: unrelated revision editing 05_figures/legends.md -> deleted status from R002 must persist!
+            r3_base = revision.snapshot(proj)
+            legends.write_text("# Figure legends\n\n## Figure 1\n\nUpdated legend after review.\n", encoding="utf-8")
+            r3_closed = {
+                "schema_version": 2,
+                "round_id": "R003",
+                "status": "complete",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": r3_base,
+                "allowed_files": ["05_figures/legends.md"],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-r3",
+                    "results": [{"check": "revision_scope_unchanged", "ok": True}],
+                    "artifact_hashes": {"05_figures/legends.md": _sha256(legends)},
+                },
+                "items": [{
+                    "id": "R003-01",
+                    "status": "done",
+                    "validated_by": ["legends_cover_plan"],
+                    "changed_files": [{"path": "05_figures/legends.md", "sha256": _sha256(legends)}],
+                }],
+            }
+            (proj / ".wf/revisions/R003.json").write_text(json.dumps(r3_closed, indent=2), encoding="utf-8")
+            self.assertTrue(revision_rounds_closed(ctx_s11b).ok)
+
+            # Negative guard 1: sneaking a legitimately deleted file back onto disk must FAIL!
+            t_supp.write_bytes(b"sneaked-back")
+            res_reappear = revision_rounds_closed(ctx_s11b)
+            self.assertFalse(res_reappear.ok)
+            self.assertIn("deleted source reappeared", res_reappear.detail)
+            t_supp.unlink()
+
+            # Negative guard 2: unauthorized deletion of an active artifact (Table_1.xlsx) must FAIL!
+            saved_main = t_main.read_bytes()
+            t_main.unlink()
+            res_missing = revision_rounds_closed(ctx_s11b)
+            self.assertFalse(res_missing.ok)
+            self.assertIn("changed source missing (04_tables/main/Table_1.xlsx)", res_missing.detail)
+            t_main.write_bytes(saved_main)
+            self.assertTrue(revision_rounds_closed(ctx_s11b).ok)
+
+            # Round R004: legitimately re-creating Table_1_p3.png in a later round supersedes R002 deletion!
+            r4_base = revision.snapshot(proj)
+            p_p3.write_bytes(b"page3-recreated-v4")
+            r4_closed = {
+                "schema_version": 2,
+                "round_id": "R004",
+                "status": "complete",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": r4_base,
+                "allowed_files": ["04_tables/main/Table_1.xlsx", "04_tables/previews/Table_1.png"],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-r4",
+                    "results": [{"check": "revision_scope_unchanged", "ok": True}],
+                    "artifact_hashes": {
+                        "04_tables/main/Table_1.xlsx": _sha256(t_main),
+                        "04_tables/previews/Table_1.png": _sha256(p_p1),
+                        "04_tables/previews/Table_1_p3.png": _sha256(p_p3),
+                    },
+                },
+                "items": [{
+                    "id": "R004-01",
+                    "status": "done",
+                    "validated_by": ["tables_threeline"],
+                    "changed_files": [{"path": "04_tables/previews/Table_1_p3.png", "sha256": _sha256(p_p3)}],
+                }],
+            }
+            (proj / ".wf/revisions/R004.json").write_text(json.dumps(r4_closed, indent=2), encoding="utf-8")
+            self.assertTrue(revision_rounds_closed(ctx_s11b).ok)
+
+            # --- Part B: Bug 7 universal check — shared cumulative outputs (claim_bindings.json, analysis_contract.json) ---
+            st.complete("S10_tables", "S11_figures")
+            st.complete("S11_figures", "S11b_prewrite_review")
+            st.complete("S11b_prewrite_review", "S08_methods")
+            (proj / "07_manuscript/claim_bindings.json").write_text('{"schema_version":1,"claims":[]}\n', encoding="utf-8")
+            (proj / "07_manuscript/methods.md").write_text("# Methods\n\nStudy design and statistical methods.\n", encoding="utf-8")
+
+            ctx_s08 = Ctx(pipe, st, proj, pipe.stage("S08_methods"), {"check": "single_section_written"})
+            res_single_ok = single_section_written(ctx_s08)
+            self.assertTrue(res_single_ok.ok, msg=res_single_ok.detail)
+            res_nofut_ok = no_future_artifacts(Ctx(pipe, st, proj, pipe.stage("S08_methods"), {"check": "no_future_artifacts"}))
+            self.assertTrue(res_nofut_ok.ok, msg=res_nofut_ok.detail)
+
+            # Prematurely creating a future prose draft (results.md at S08) must STILL be blocked!
+            (proj / "07_manuscript/results.md").write_text("# Results\n\nPremature draft.\n", encoding="utf-8")
+            res_single_fail = single_section_written(ctx_s08)
+            self.assertFalse(res_single_fail.ok)
+            self.assertIn("07_manuscript/results.md", res_single_fail.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

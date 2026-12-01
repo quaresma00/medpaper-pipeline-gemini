@@ -430,13 +430,16 @@ def _cmd_mark(args, project: Path, state: State) -> int:
         current_map = scoped.snapshot(project)
         candidate_rels = {Path(r).as_posix() for r in item.get("affected_sources", [])}
         allowed_scope = {Path(r).as_posix() for r in revision.get("allowed_files", [])}
-        for rel in sorted(candidate_rels | allowed_scope):
+        tracked_rels = candidate_rels | allowed_scope | {
+            r for r in set(baseline_map) | set(current_map) if scoped.is_in_allowed_scope(r, allowed_scope)
+        }
+        for rel in sorted(tracked_rels):
             if scoped.renewable(rel) or not _valid_project_rel(rel):
                 continue
             src = project / rel
             base_dig = baseline_map.get(rel)
             if base_dig is not None and not src.exists():
-                if rel in candidate_rels and rel not in deleted_arg:
+                if (rel in candidate_rels or scoped.is_in_allowed_scope(rel, allowed_scope)) and rel not in deleted_arg:
                     deleted_arg.append(rel)
             elif src.is_file():
                 cur_dig = current_map.get(rel) or _sha256_file(src)
@@ -455,7 +458,8 @@ def _cmd_mark(args, project: Path, state: State) -> int:
             raise ValueError(f"unsafe changed-file path: {rel}")
         source = project / rel
         if not source.is_file():
-            raise ValueError(f"changed file does not exist: {rel}")
+            hint = " (use --deleted-file or --auto-changed if intentionally removed)" if Path(rel).as_posix() in revision.get("baseline", {}) else ""
+            raise ValueError(f"changed file does not exist: {rel}{hint}")
         normalized = Path(rel).as_posix()
         changed_names.add(normalized)
         from wfcore.determinism import receipt

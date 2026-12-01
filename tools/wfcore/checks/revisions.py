@@ -81,13 +81,24 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
             problems.append(f"{path.name}: not a completed supported revision round")
             continue
         if revision.get("schema_version") == 2:
+            from ..revision import is_in_allowed_scope
             proof = revision.get("validation", {})
             if not proof.get("ok") or not proof.get("input_signature") or not proof.get("results"):
                 problems.append(f"{path.name}: no actual scoped-check evidence")
-            for rel, expected in proof.get("artifact_hashes", {}).items():
+            artifact_hashes = proof.get("artifact_hashes", {})
+            for rel, expected in artifact_hashes.items():
                 if not renewable(rel):
-                    latest_receipts[rel] = (path.name, "scoped validation", {"path":rel, "sha256":expected,
-                                             "content_sha256":proof.get("artifact_content", {}).get(rel)})
+                    latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "sha256": expected,
+                                             "content_sha256": proof.get("artifact_content", {}).get(rel)})
+            if proof.get("ok"):
+                allowed_set = set(revision.get("allowed_files", []))
+                deleted_set = set(proof.get("deleted_files", []))
+                for rel in revision.get("baseline", {}):
+                    if rel not in artifact_hashes and is_in_allowed_scope(rel, allowed_set) and not renewable(rel):
+                        deleted_set.add(rel)
+                for rel in sorted(deleted_set):
+                    if not renewable(rel):
+                        latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "deleted": True, "sha256": "DELETED"})
         items = revision.get("items")
         if not isinstance(items, list) or not items:
             problems.append(f"{path.name}: no revision items")
@@ -104,8 +115,9 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
                 continue
             for receipt in [*changed,*inspected]:
                 rel = receipt.get("path") if isinstance(receipt, dict) else None
+                is_deleted = bool(isinstance(receipt, dict) and receipt.get("deleted"))
                 expected = receipt.get("sha256") if isinstance(receipt, dict) else None
-                if not rel or not expected:
+                if not rel or (not expected and not is_deleted):
                     problems.append(f"{path.name}/{item_id}: malformed changed-file proof")
                     continue
                 # A later completed revision may legitimately supersede the same source.

@@ -86,8 +86,9 @@ def input_signature(project: Path, revision: dict, files: dict | None = None) ->
                         join_external_inputs[ref] = {"resolved_path": str(source), "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
     from .buildproof import load as build_receipts
     observed={}
+    allowed_set = set(revision.get("allowed_files", []))
     for output,receipt in build_receipts(project).items():
-        if output not in revision.get("allowed_files",[]):continue
+        if not is_in_allowed_scope(output, allowed_set):continue
         inputs={}
         for name in receipt.get("sources",{}):
             if name in receipt.get("engine_inputs",[]):continue
@@ -124,6 +125,11 @@ def _is_allowed_multipage_table_preview(rel: str, allowed: set[str]) -> bool:
     return f"{m.group(1)}.png" in allowed or "04_tables/qc/table_qc_report.json" in allowed
 
 
+def is_in_allowed_scope(rel: str, allowed: set[str]) -> bool:
+    """True when rel is an explicitly planned/control path or an authorized dynamic page split."""
+    return rel in allowed or _is_allowed_multipage_table_preview(rel, allowed)
+
+
 def guard_outputs(project: Path, outputs: list[Path]) -> None:
     revision = active(project)
     if not revision:
@@ -138,7 +144,7 @@ def guard_outputs(project: Path, outputs: list[Path]) -> None:
             rel = path.resolve().relative_to(project.resolve()).as_posix()
         except ValueError as exc:
             raise ValueError("revision output leaves the project") from exc
-        if rel not in allowed and not _is_allowed_multipage_table_preview(rel, allowed):
+        if not is_in_allowed_scope(rel, allowed):
             raise ValueError(f"out-of-scope build: {rel}; declare its dependency before writing")
 
 
@@ -149,7 +155,7 @@ def scope_problems(project: Path, revision: dict, files: dict | None = None) -> 
     # Only renewable source receipts/cache and backstage QC can be control maintenance.
     # Manuscripts, results, scripts, figures and tables are never exempt.
     def maintenance(rel):
-        if renewable(rel) or _is_allowed_multipage_table_preview(rel, allowed):
+        if renewable(rel) or is_in_allowed_scope(rel, allowed):
             return True
         # A new journal may preserve the old integration/bundle, but only as byte-identical
         # new archive files. Existing archived attempts are never mutable control records.
@@ -429,12 +435,16 @@ def check_round(project: Path, pipeline, state, path: Path, revision: dict) -> i
     check_identities = {}
     results, signature, files = validate(project, pipeline, state, revision, check_identities=check_identities)
     from .determinism import content_sha256
+    allowed_set = set(revision.get("allowed_files", []))
+    baseline_map = revision.get("baseline", {})
     revision["validation"] = {"input_signature": signature, "ok": not any(r.blocking for r in results),
                               "checked_at": datetime.now(timezone.utc).isoformat(),
                               "artifact_hashes": {rel: (h if not h.startswith("stat:") else _sha256(project / rel))
-                                                  for rel, h in files.items() if rel in revision["allowed_files"] and not renewable(rel)},
+                                                  for rel, h in files.items() if is_in_allowed_scope(rel, allowed_set) and not renewable(rel)},
+                              "deleted_files": sorted(rel for rel in baseline_map
+                                                      if rel not in files and is_in_allowed_scope(rel, allowed_set) and not renewable(rel)),
                               "artifact_content": {rel: content_sha256(project / rel) for rel in files
-                                                   if rel in revision["allowed_files"] and not renewable(rel)
+                                                   if is_in_allowed_scope(rel, allowed_set) and not renewable(rel)
                                                    and (Path(rel).suffix.lower() in {".docx", ".xlsx"}
                                                         or rel in {"04_tables/manifest.json", "05_figures/qc/qc_report.json"})},
                               "renewable_evidence": {r: h for r, h in files.items() if renewable(r)},
