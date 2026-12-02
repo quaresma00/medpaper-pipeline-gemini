@@ -42,6 +42,13 @@ def _sha256(path) -> str:
     return digest.hexdigest()
 
 
+def _canon_review_stage(stage_id: object) -> str | None:
+    if not isinstance(stage_id, str) or not stage_id.strip():
+        return None
+    cleaned = stage_id.strip()
+    return "S24_package_human_review" if cleaned == "S25_submission_audit" else cleaned
+
+
 @check("revision_rounds_closed")
 def revision_rounds_closed(ctx: Ctx) -> Result:
     active = ctx.state.data.get("active_revision_round")
@@ -69,6 +76,9 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
         return Result(True, "revision_rounds_closed", "no revision rounds recorded")
     problems = []
     count = 0
+    stage_indices = {s.id: s.index for s in ctx.pipeline.stages}
+    current_state_stage = _canon_review_stage(ctx.state.current)
+    current_state_idx = stage_indices.get(current_state_stage, ctx.stage.index) if current_state_stage else ctx.stage.index
     latest_receipts: dict[str, tuple[str, str, str]] = {}
     for path in sorted(directory.glob("R*.json")):
         count += 1
@@ -80,25 +90,35 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
         if revision.get("schema_version") not in {1, 2} or revision.get("status") != "complete":
             problems.append(f"{path.name}: not a completed supported revision round")
             continue
+        round_checkpoint = _canon_review_stage(revision.get("review_stage"))
+        round_idx = stage_indices.get(round_checkpoint) if round_checkpoint else None
+        # Every historical round is checked for structural completion/validation above, while
+        # working-tree drift is skipped only for strictly earlier checkpoints already passed
+        # (subsequent stages legitimately update shared files such as notes.md, claim_bindings.json,
+        # library.json, and post-S19 science is guarded by scientific_master_unchanged).
+        same_checkpoint = not (
+            round_idx is not None and round_idx < ctx.stage.index and round_idx < current_state_idx
+        )
         if revision.get("schema_version") == 2:
             from ..revision import is_in_allowed_scope
             proof = revision.get("validation", {})
             if not proof.get("ok") or not proof.get("input_signature") or not proof.get("results"):
                 problems.append(f"{path.name}: no actual scoped-check evidence")
             artifact_hashes = proof.get("artifact_hashes", {})
-            for rel, expected in artifact_hashes.items():
-                if not renewable(rel):
-                    latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "sha256": expected,
-                                             "content_sha256": proof.get("artifact_content", {}).get(rel)})
-            if proof.get("ok"):
-                allowed_set = set(revision.get("allowed_files", []))
-                deleted_set = set(proof.get("deleted_files", []))
-                for rel in revision.get("baseline", {}):
-                    if rel not in artifact_hashes and is_in_allowed_scope(rel, allowed_set) and not renewable(rel):
-                        deleted_set.add(rel)
-                for rel in sorted(deleted_set):
+            if same_checkpoint:
+                for rel, expected in artifact_hashes.items():
                     if not renewable(rel):
-                        latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "deleted": True, "sha256": "DELETED"})
+                        latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "sha256": expected,
+                                                 "content_sha256": proof.get("artifact_content", {}).get(rel)})
+                if proof.get("ok"):
+                    allowed_set = set(revision.get("allowed_files", []))
+                    deleted_set = set(proof.get("deleted_files", []))
+                    for rel in revision.get("baseline", {}):
+                        if rel not in artifact_hashes and is_in_allowed_scope(rel, allowed_set) and not renewable(rel):
+                            deleted_set.add(rel)
+                    for rel in sorted(deleted_set):
+                        if not renewable(rel):
+                            latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "deleted": True, "sha256": "DELETED"})
         items = revision.get("items")
         if not isinstance(items, list) or not items:
             problems.append(f"{path.name}: no revision items")
@@ -122,8 +142,8 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
                     continue
                 # A later completed revision may legitimately supersede the same source.
                 # Keep every old receipt as history, but compare the working tree only with
-                # the newest completed receipt for each path.
-                if not renewable(str(rel)):
+                # the newest completed receipt for each path at the active review checkpoint.
+                if same_checkpoint and not renewable(str(rel)):
                     latest_receipts[str(rel)] = (path.name, str(item_id), receipt)
     for rel, (round_name, item_id, expected) in latest_receipts.items():
         source = ctx.project / rel

@@ -2952,6 +2952,117 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertFalse(res_bad_meth.ok)
             self.assertIn("999", res_bad_meth.detail)
 
+    def test_21_cross_checkpoint_revision_drift_isolation_and_same_stage_guard(self) -> None:
+        """Universal Bug 12 verification: S11b closed revision receipts do not block later S13/S17 updates at S19/S24, while same-checkpoint drift and incomplete historical rounds still fail."""
+        from wfcore import registry
+        from wfcore.checks import Ctx
+        from wfcore.checks.revisions import revision_rounds_closed
+        from wfcore.packagefreeze import _sha256
+        from wfcore.state import State
+
+        pipe = registry.load()
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in ("03_analysis", "06_refs", "07_manuscript", ".wf/revisions"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            st = State(proj, ".wf").create("medpaper", "1.32.0", "S11b_prewrite_review")
+
+            notes_p = proj / "03_analysis/notes.md"
+            claims_p = proj / "07_manuscript/claim_bindings.json"
+            lib_p = proj / "06_refs/library.json"
+            notes_p.write_text("# Notes\n\nS11b analysis notes.\n", encoding="utf-8")
+            claims_p.write_text('{"schema_version":1,"claims":[{"path":"04_tables/main/Table_1.xlsx"}]}\n', encoding="utf-8")
+            lib_p.write_text('{"entries":[{"citekey":"comp2023"}]}\n', encoding="utf-8")
+
+            r1_s11b = {
+                "schema_version": 2,
+                "round_id": "R001",
+                "status": "complete",
+                "review_stage": "S11b_prewrite_review",
+                "baseline": {},
+                "allowed_files": ["03_analysis/notes.md", "07_manuscript/claim_bindings.json", "06_refs/library.json"],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-s11b",
+                    "results": [{"check": "revision_scope_unchanged", "ok": True}],
+                    "artifact_hashes": {
+                        "03_analysis/notes.md": _sha256(notes_p),
+                        "07_manuscript/claim_bindings.json": _sha256(claims_p),
+                        "06_refs/library.json": _sha256(lib_p),
+                    },
+                },
+                "items": [{
+                    "id": "R001-01",
+                    "status": "done",
+                    "validated_by": ["writing_ready"],
+                    "changed_files": [
+                        {"path": "03_analysis/notes.md", "sha256": _sha256(notes_p)},
+                        {"path": "07_manuscript/claim_bindings.json", "sha256": _sha256(claims_p)},
+                    ],
+                }],
+            }
+            (proj / ".wf/revisions/R001.json").write_text(json.dumps(r1_s11b, indent=2), encoding="utf-8")
+
+            # 1) While STILL at S11b_prewrite_review, untracked post-close drift MUST be blocked!
+            notes_p.write_text("# Notes\n\nUntracked edit while still at S11b.\n", encoding="utf-8")
+            res_s11b_drift = revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S11b_prewrite_review"), {}))
+            self.assertFalse(res_s11b_drift.ok)
+            self.assertIn("03_analysis/notes.md", res_s11b_drift.detail)
+
+            # Restore S11b state -> S11b passes
+            notes_p.write_text("# Notes\n\nS11b analysis notes.\n", encoding="utf-8")
+            self.assertTrue(revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S11b_prewrite_review"), {})).ok)
+
+            # 2) Advance through S09, S13, S17 to S19_human_review: downstream stages legitimately update notes.md, claim_bindings.json, and library.json!
+            st.data["current"] = "S19_human_review"
+            st.save()
+            notes_p.write_text("# Notes\n\nS13 updated Introduction/Discussion citation points [@ref2024].\n", encoding="utf-8")
+            claims_p.write_text('{"schema_version":1,"claims":[{"path":"04_tables/main/Table_1.xlsx"},{"path":"07_manuscript/results.md"}]}\n', encoding="utf-8")
+            lib_p.write_text('{"entries":[{"citekey":"comp2023"},{"citekey":"ref2024"}]}\n', encoding="utf-8")
+
+            res_s19_ok = revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {}))
+            self.assertTrue(res_s19_ok.ok, msg=res_s19_ok.detail)
+
+            # 3) If an S19 round (R002) closes and its file subsequently drifts while at S19, S19 MUST block it!
+            full_p = proj / "07_manuscript/full_manuscript.md"
+            full_p.write_text("# Abstract\n\nApproved text.\n", encoding="utf-8")
+            r2_s19 = {
+                "schema_version": 2,
+                "round_id": "R002",
+                "status": "complete",
+                "review_stage": "S19_human_review",
+                "baseline": {},
+                "allowed_files": ["07_manuscript/full_manuscript.md"],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig-s19",
+                    "results": [{"check": "manuscript_structure", "ok": True}],
+                    "artifact_hashes": {"07_manuscript/full_manuscript.md": _sha256(full_p)},
+                },
+                "items": [{
+                    "id": "R002-01",
+                    "status": "done",
+                    "validated_by": ["manuscript_structure"],
+                    "changed_files": [{"path": "07_manuscript/full_manuscript.md", "sha256": _sha256(full_p)}],
+                }],
+            }
+            (proj / ".wf/revisions/R002.json").write_text(json.dumps(r2_s19, indent=2), encoding="utf-8")
+            self.assertTrue(revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {})).ok)
+
+            full_p.write_text("# Abstract\n\nTampered after R002 closure at S19.\n", encoding="utf-8")
+            res_s19_drift = revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {}))
+            self.assertFalse(res_s19_drift.ok)
+            self.assertIn("07_manuscript/full_manuscript.md", res_s19_drift.detail)
+            full_p.write_text("# Abstract\n\nApproved text.\n", encoding="utf-8")
+
+            # 4) Structural integrity of historical rounds is STILL enforced across checkpoints (tampering R001 validation.ok -> fails at S19)!
+            r1_bad = json.loads((proj / ".wf/revisions/R001.json").read_text(encoding="utf-8"))
+            r1_bad["validation"]["ok"] = False
+            (proj / ".wf/revisions/R001.json").write_text(json.dumps(r1_bad, indent=2), encoding="utf-8")
+            res_hist_bad = revision_rounds_closed(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {}))
+            self.assertFalse(res_hist_bad.ok)
+            self.assertIn("R001.json", res_hist_bad.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
