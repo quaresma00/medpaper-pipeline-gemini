@@ -219,7 +219,11 @@ def _norm_dashes(text: str) -> str:
     return _DASH_CHARS_RE.sub("-", str(text or ""))
 
 
-def claim_values(claim, catalog, label_text):
+def _contains_dash_norm(needle: str, haystack: str) -> bool:
+    return bool(needle and (needle in haystack or _norm_dashes(needle) in _norm_dashes(haystack)))
+
+
+def claim_values(claim, catalog, label_text, *, include_context_numbers: bool = False):
     from .checks.numbers import _walk
     strings = set()
     p_values = set()
@@ -237,6 +241,13 @@ def claim_values(claim, catalog, label_text):
         if _norm_dashes(label).casefold() not in norm_label_text:
             raise ValueError(f"{key}: outcome label {label!r} missing from the bound text/label cells")
         _walk(fact["values"], strings)
+        if include_context_numbers:
+            for ctx_k in ("outcome", "population", "comparison", "model", "timepoint", "unit"):
+                ctx_v = fact["context"].get(ctx_k)
+                if isinstance(ctx_v, str) and ctx_v.strip() and not _not_applicable(ctx_v):
+                    _walk(ctx_v, strings)
+                    if claim.get("_project") is not None:
+                        _walk(clinical_label(ctx_v, claim["_project"]), strings)
         for name, value in fact["values"].items():
             if name.casefold() in {"p", "p_value", "pvalue", "adjusted_p", "q_value"}:
                 p_values.add(float(value))
@@ -454,14 +465,20 @@ def validate_context(project, rel, text, claim, catalog, *, required, label_look
             expected = label_lookup(fact["context"][field])
             # A known alternative exported context is not a free synonym. Inspect only
             # this same claim, not unrelated paragraphs or another study's vocabulary.
+            # Sibling facts explicitly co-bound in `all_facts` for the same multi-finding sentence are legitimate.
             alternatives = alternatives_by_field[field] if alternatives_by_field is not None else {
                 label_lookup(other["context"][field]) for other in catalog.values()
                 if not _not_applicable(other["context"][field])}
-            expected_words = set(re.findall(r"\w+", expected.casefold()))
+            all_bound_words = {
+                w
+                for bf in all_facts
+                if not _not_applicable(bf["context"][field])
+                for w in re.findall(r"\w+", _norm_dashes(label_lookup(bf["context"][field])).casefold())
+            }
             attributed_text = quote + "\n" + "\n".join(re.findall(r"^\s{0,3}#{1,6}\s+(.+)$", scopes[0], re.M))
             matcher = _unit_matches if field == "unit" else _phrase
             foreign = [term for term in alternatives if _phrase(term, attributed_text) and
-                       not set(re.findall(r"\w+", term.casefold())) <= expected_words and
+                       not set(re.findall(r"\w+", _norm_dashes(term).casefold())) <= all_bound_words and
                        not (field == "unit" and _unit_matches(expected, term))]
             if foreign and not matcher(expected, quote):
                 raise ValueError(f"{key}: {field} text names another exported context {foreign[0]!r}; resolve the finding/text attribution")
@@ -469,7 +486,7 @@ def validate_context(project, rel, text, claim, catalog, *, required, label_look
                 lambda exp_v, snp_v: _phrase(exp_v, snp_v) or (not foreign and _clinical_shorthand_matches(exp_v, snp_v))
             )
             if isinstance(observed, str):
-                if not observed.strip() or observed not in quote or not matcher(expected, observed):
+                if not observed.strip() or not _contains_dash_norm(observed, quote) or not matcher(expected, observed):
                     raise ValueError(f"{key}: {field} literal evidence does not align the current claim with source context {expected!r}")
                 continue
             if not isinstance(observed, dict):
@@ -488,11 +505,11 @@ def validate_context(project, rel, text, claim, catalog, *, required, label_look
             if not isinstance(anchor, str) or not anchor.strip() or scope not in {"claim", "section"}:
                 raise ValueError(f"{key}: {field} needs an exact current-context quote and claim/section scope")
             if scope == "claim":
-                present = anchor in quote
+                present = _contains_dash_norm(anchor, quote)
             else:
                 # A section anchor must actually precede or occur in this finding in
                 # every matching scope; Abstract context cannot certify main Results.
-                present = all(anchor in part[:part.rindex(quote) + len(quote)] for part in scopes)
+                present = all(_contains_dash_norm(anchor, part[:part.rindex(quote) + len(quote)]) for part in scopes)
             if not present:
                 raise ValueError(f"{key}: {field} context anchor is absent, later than the finding or belongs to another section")
             if mode == "literal":
@@ -520,7 +537,7 @@ def _has_discussion_bindings(rows: list[dict], rel: str) -> bool:
 
 
 def validate_prose(project, rel, text, *, already_masked: bool = False):
-    from .checks.numbers import _offenders, _scrub, NUM_RE
+    from .checks.numbers import _offenders, _scrub, load_allowlist, NUM_RE
     from .state import State, version_tuple
     is_discussion_file = rel.endswith("discussion.md")
     relevant = rel.endswith(("results.md", "abstract.md", "full_manuscript.md")) or is_discussion_file
@@ -547,7 +564,8 @@ def validate_prose(project, rel, text, *, already_masked: bool = False):
             return [f"{rel}: " + "; ".join(ext_problems[:4])]
         text = masked
     body = results_text(text, rel, include_discussion=include_discussion)
-    if not NUM_RE.search(_scrub(body)):
+    allowed_constants = load_allowlist(project)
+    if not _offenders(body, set(), set(), allowed_constants):
         return []
     try:
         catalog = facts(project)
@@ -577,7 +595,9 @@ def validate_prose(project, rel, text, *, already_masked: bool = False):
                     "claim text is missing or changed; update the affected binding "
                     "(or run: uv run python tools/manuscript/sync_claims.py --reanchor)"
                 )
-            floats, strings, p_values = claim_values({**row, "_project": project}, catalog, quote)
+            floats, strings, p_values = claim_values(
+                {**row, "_project": project}, catalog, quote, include_context_numbers=True
+            )
             current_context = context_required or row.get("context_evidence") is not None
             if current_context:
                 start, end, scope = _locate_claim(body, quote, row, outline)
@@ -605,14 +625,14 @@ def validate_prose(project, rel, text, *, already_masked: bool = False):
             proportion_errors = validate_proportions(row, catalog, quote, required=percentage_required)
             if proportion_errors:
                 raise ValueError("; ".join(proportion_errors))
-            bad = _offenders(quote, floats, strings, set(), p_values)
+            bad = _offenders(quote, floats, strings, allowed_constants, p_values)
             if bad:
                 raise ValueError(f"claim contains values absent from its own fact(s): {bad[:5]}")
             for start, end in spans:
                 covered[start:end] = " " * (end - start)
                 used_spans.add((start, end))
             count += 1
-        if NUM_RE.search(_scrub("".join(covered))):
+        if _offenders("".join(covered), set(), set(), allowed_constants):
             raise ValueError("reported numeric text lacks a source-bound claim; bind each reported finding, not a whole section")
         if not count:
             raise ValueError("no result claims bound")

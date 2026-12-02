@@ -17,7 +17,7 @@ from itertools import combinations
 from pathlib import Path
 
 from . import claims, xlsxlite
-from .checks.numbers import NUM_RE, _norm, _offenders, _scrub
+from .checks.numbers import NUM_RE, _norm, _offenders, _scrub, load_allowlist
 from .clinicalpresentation import label as clinical_label
 from .readiness import atomic_json
 from .revision import guard_outputs
@@ -168,12 +168,13 @@ def _word_set(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", (text or "").casefold()) if len(w) >= 2}
 
 
-def _fact_pool(fid: str, fact: dict, project: Path) -> tuple[set, set, set]:
+def _fact_pool(fid: str, fact: dict, project: Path, *, include_context_numbers: bool = False) -> tuple[set, set, set]:
     outcome_lbl = str(fact.get("context", {}).get("outcome", ""))
     return claims.claim_values(
         {"fact_ids": [fid], "_project": project},
         {fid: fact},
         f"{outcome_lbl} {clinical_label(outcome_lbl, project)}",
+        include_context_numbers=include_context_numbers,
     )
 
 
@@ -277,21 +278,28 @@ def _score_fact_against_context(fact: dict, ctx_text: str, project: Path) -> int
     return score
 
 
+def _dash_flex_regex(cand: str) -> str:
+    return re.escape(claims._norm_dashes(cand)).replace(r"\-", r"[-\u2010-\u2014\u2212]")
+
+
 def _select_covering_facts(
     text: str,
     ctx_text: str,
     catalog: dict,
     pools: dict[str, tuple[set, set, set]],
     project: Path,
+    *,
+    allowed_constants: set[str] | None = None,
 ) -> tuple[list[str] | None, list[list[str]]]:
     """Return (unique_winner_fids, candidate_fid_sets) covering all numbers in `text`."""
+    allowed = allowed_constants or set()
     quote_fams = claims.measure_families(text) | claims.measure_families(ctx_text)
 
     single_cands: list[tuple[int, list[str]]] = []
     combined_for_outcome = f"{text} {ctx_text}"
     for fid, fact in catalog.items():
         fl, st, pv = pools[fid]
-        if _offenders(text, fl, st, set(), pv):
+        if _offenders(text, fl, st, allowed, pv):
             continue
         try:
             claims.claim_values({"fact_ids": [fid], "_project": project}, catalog, combined_for_outcome)
@@ -312,34 +320,38 @@ def _select_covering_facts(
             return tied[0], tied
         return None, [c[1] for c in single_cands[:5]]
 
-    # Try 2-fact combinations only among facts that cover at least one number in `text`
-    txt_nums = {_norm(m.group(1)) for m in NUM_RE.finditer(_scrub(text))}
+    # Try 2-fact or 3-fact combinations only among facts whose outcome matches and that cover >=1 number in `text`
+    base_offenders = set(_offenders(text, set(), set(), allowed))
+    if not base_offenders:
+        return None, []
     partial_fids: list[str] = []
     for fid in catalog:
+        try:
+            claims.claim_values({"fact_ids": [fid], "_project": project}, catalog, combined_for_outcome)
+        except ValueError:
+            continue
         fl, st, pv = pools[fid]
-        rem = set(_offenders(text, fl, st, set(), pv))
-        if len(rem) < len(txt_nums):
+        rem = set(_offenders(text, fl, st, allowed, pv))
+        if len(rem) < len(base_offenders):
             partial_fids.append(fid)
 
-    pair_cands: list[tuple[int, list[str]]] = []
-    for f1, f2 in combinations(partial_fids[:25], 2):
-        fl = pools[f1][0] | pools[f2][0]
-        st = pools[f1][1] | pools[f2][1]
-        pv = pools[f1][2] | pools[f2][2]
-        if _offenders(text, fl, st, set(), pv):
-            continue
-        sc = _score_fact_against_context(catalog[f1], f"{text} | {ctx_text}", project) + _score_fact_against_context(
-            catalog[f2], f"{text} | {ctx_text}", project
-        )
-        pair_cands.append((sc, [f1, f2]))
-
-    if pair_cands:
-        pair_cands.sort(key=lambda x: x[0], reverse=True)
-        top_score = pair_cands[0][0]
-        tied = [c[1] for c in pair_cands if c[0] == top_score]
-        if len(tied) == 1:
-            return tied[0], tied
-        return None, [c[1] for c in pair_cands[:5]]
+    for combo_size in (2, 3):
+        combo_cands: list[tuple[int, list[str]]] = []
+        for combo in combinations(partial_fids[:20], combo_size):
+            fl = set().union(*(pools[f][0] for f in combo))
+            st = set().union(*(pools[f][1] for f in combo))
+            pv = set().union(*(pools[f][2] for f in combo))
+            if _offenders(text, fl, st, allowed, pv):
+                continue
+            sc = sum(_score_fact_against_context(catalog[f], f"{text} | {ctx_text}", project) for f in combo)
+            combo_cands.append((sc, list(combo)))
+        if combo_cands:
+            combo_cands.sort(key=lambda x: x[0], reverse=True)
+            top_score = combo_cands[0][0]
+            tied = [c[1] for c in combo_cands if c[0] == top_score]
+            if len(tied) == 1:
+                return tied[0], tied
+            return None, [c[1] for c in combo_cands[:5]]
 
     return None, []
 
@@ -357,11 +369,11 @@ def _find_prose_observation(
         return None
     expected = clinical_label(expected_raw, project)
 
-    # 1. Exact or shorthand substring in `quote`
+    # 1. Exact or dash-equivalent substring in `quote`
     for cand in (expected, expected_raw, claims._strip_sample_size(expected)):
         if cand and cand in quote:
             return cand
-        m = re.search(r"(?<!\w)" + re.escape(cand) + r"(?!\w)", quote, re.I) if cand else None
+        m = re.search(r"(?<!\w)" + _dash_flex_regex(cand) + r"(?!\w)", quote, re.I) if cand else None
         if m:
             return m.group(0)
 
@@ -381,7 +393,7 @@ def _find_prose_observation(
     for cand in (expected, expected_raw, claims._strip_sample_size(expected)):
         if cand and cand in preceding_scope:
             return {"mode": "literal", "scope": "section", "quote": cand}
-        m = re.search(r"(?<!\w)" + re.escape(cand) + r"(?!\w)", preceding_scope, re.I) if cand else None
+        m = re.search(r"(?<!\w)" + _dash_flex_regex(cand) + r"(?!\w)", preceding_scope, re.I) if cand else None
         if m:
             return {"mode": "literal", "scope": "section", "quote": m.group(0)}
 
@@ -424,7 +436,9 @@ def scaffold_claim_bindings(
     if norm_only and norm_only.startswith("project/"):
         norm_only = norm_only[len("project/") :]
 
-    pools = {fid: _fact_pool(fid, f, project) for fid, f in catalog.items()}
+    table_pools = {fid: _fact_pool(fid, f, project, include_context_numbers=False) for fid, f in catalog.items()}
+    prose_pools = {fid: _fact_pool(fid, f, project, include_context_numbers=True) for fid, f in catalog.items()}
+    allowed_constants = load_allowlist(project)
     stats = {
         "binding_file": binding_rel,
         "table_cells_added": 0,
@@ -474,7 +488,7 @@ def scaffold_claim_bindings(
                 grp_txt = wb.row_group_header(sh.name, cell.ref) or ""
                 col_hdrs = wb.column_headers(sh.name, cell.ref)
                 ctx_str = " | ".join(x for x in (stub_txt, grp_txt, *col_hdrs) if x)
-                winner, cands = _select_covering_facts(val_txt, ctx_str, catalog, pools, project)
+                winner, cands = _select_covering_facts(val_txt, ctx_str, catalog, table_pools, project)
                 new_row: dict[str, object] = {
                     "path": rel_x,
                     "sheet": sh.name,
@@ -510,7 +524,7 @@ def scaffold_claim_bindings(
     for rel_md in md_targets:
         raw_md = (project / rel_md).read_text(encoding="utf-8")
         body = claims.results_text(raw_md, rel_md, include_discussion=True)
-        if not NUM_RE.search(_scrub(body)):
+        if not _offenders(body, set(), set(), allowed_constants):
             continue
         outline = claims._outline(body)
         covered_quotes = [str(r.get("text", "")) for r in rows if r.get("path") == rel_md and r.get("text")]
@@ -520,7 +534,7 @@ def scaffold_claim_bindings(
                 masked_body = masked_body.replace(q, " " * len(q))
 
         for sent in split_prose_sentences(masked_body):
-            if not NUM_RE.search(_scrub(sent)) or sent not in body:
+            if not _offenders(sent, set(), set(), allowed_constants) or sent not in body:
                 continue
             pos = body.find(sent)
             preceding_nodes = [n for n in outline if n["start"] <= pos]
@@ -528,7 +542,9 @@ def scaffold_claim_bindings(
             sec_start = preceding_nodes[-1]["start"] if preceding_nodes else 0
             preceding_scope = body[sec_start : pos + len(sent)]
             ctx_str = " > ".join(sec_path)
-            winner, cands = _select_covering_facts(sent, ctx_str, catalog, pools, project)
+            winner, cands = _select_covering_facts(
+                sent, ctx_str, catalog, prose_pools, project, allowed_constants=allowed_constants
+            )
             entry: dict[str, object] = {
                 "path": rel_md,
                 "section": sec_path,

@@ -144,6 +144,11 @@ def _find_reanchor_candidate(
     return best_cand, None
 
 
+def _dash_flex_pattern(text: str) -> str:
+    normed = claims._norm_dashes(text)
+    return re.escape(normed).replace(r"\-", r"[-\u2010-\u2014\u2212]")
+
+
 def _adapt_anchor_in_quote(anchor: str, new_quote: str) -> str:
     if not anchor or anchor in new_quote:
         return anchor
@@ -151,10 +156,10 @@ def _adapt_anchor_in_quote(anchor: str, new_quote: str) -> str:
         converted = journalspec.spelling(anchor, system)
         if converted in new_quote:
             return converted
-        m = re.search(r"(?<!\w)" + re.escape(converted) + r"(?!\w)", new_quote, re.I)
+        m = re.search(r"(?<!\w)" + _dash_flex_pattern(converted) + r"(?!\w)", new_quote, re.I)
         if m:
             return m.group(0)
-    m_orig = re.search(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)", new_quote, re.I)
+    m_orig = re.search(r"(?<!\w)" + _dash_flex_pattern(anchor) + r"(?!\w)", new_quote, re.I)
     if m_orig:
         return m_orig.group(0)
     return anchor

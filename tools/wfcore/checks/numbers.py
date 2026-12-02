@@ -31,8 +31,9 @@ P_RE = re.compile(r"\b[Pp]\s*([<>=≤≥])\s*(0?\.\d+(?:[eE][+-]?\d+)?)\b")
 
 
 def normalize_grouping(text):
-    # Strict three-digit groups only: never merge a comma-separated list or round a value.
-    pattern = r"(?<![\w.,])([+\-−]?\d{1,3}(?:[,\u00a0\u2009\u202f]\d{3})+(?:\.\d+)?)(?![\w.,])"
+    # Strict three-digit groups only: never merge a comma-separated list or round a value,
+    # while normalizing numbers followed by prose list commas (", ") or sentence-ending periods (".").
+    pattern = r"(?<![\w.,])([+\-−]?\d{1,3}(?:[,\u00a0\u2009\u202f]\d{3})+(?:\.\d+)?)(?![\w]|\.\d|,\d)"
     return re.sub(pattern, lambda m: re.sub(r"[,\u00a0\u2009\u202f]", "", m[0]), text)
 
 
@@ -160,15 +161,29 @@ def _scrub(text: str, *, table_non_result: bool = False) -> str:
         flags=re.I,
     )
     text = re.sub(r"\b(19|20)\d{2}\s*[-\u2013]\s*(19|20)?\d{2}\b", " ", text)  # not scrubbed values
+    text = re.sub(r"\b(?:from|between)\s+(?:19|20)\d{2}\s+(?:to|and|through)\s+(?:19|20)\d{2}\b", " ", text, flags=re.I)
     text = re.sub(
-        r"\b(?:waves?|surveys?|cycles?|years?|cohorts?|calendar\s+years?|baseline\s+in|enrolled\s+in|conducted\s+in)\s+(?:19|20)\d{2}\b",
+        r"\b(?:waves?|surveys?|cycles?|years?|cohorts?|calendar\s+years?|baseline\s+in|enrolled\s+in|conducted\s+in|"
+        r"in|during|since|until|through|by|before|after|from)\s+(?:the\s+)?(?:19|20)\d{2}\b",
         " ",
         text,
         flags=re.I,
     )
-    # Eligibility / demographic cutoff modifiers (e.g. "aged ≥45 years", "age >= 60 yr", "≥18 years of age")
+    text = re.sub(
+        r"\b(?:19|20)\d{2}\s+(?:waves?|surveys?|cycles?|cohorts?|baselines?|follow-ups?|editions?|releases?|guidelines?|criteria|census)\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    # Eligibility / demographic cutoff modifiers (e.g. "aged ≥45 years", "aged 45 years or older", "≥18 years of age")
     text = re.sub(
         r"\b(?:aged|age)\s*(?:<=|>=|<|>|≤|≥)\s*\d+(?:\s*(?:years?|yrs?|yr|y|months?|mos?|days?))?\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"\b(?:aged?|ages)\s+\d+\s*(?:years?|yrs?)\s+(?:or\s+(?:older|younger|more|less)|and\s+(?:older|over|above|younger|under))\b",
         " ",
         text,
         flags=re.I,
@@ -450,12 +465,12 @@ def numbers_cross_match(ctx: Ctx) -> Result:
                 if key.endswith(label.split()[-1]) or label in key:
                     matched_label = label
                     for v in vals:
-                        for m in NUM_RE.finditer(str(v)):
+                        for m in NUM_RE.finditer(normalize_grouping(str(v))):
                             pool.add(m.group(1))
         if not pool:
             continue
         checked += 1
-        body = ARTIFACT_RE.sub(" ", CITE_RE.sub(" ", sent))
+        body = _scrub(sent)
         for m in NUM_RE.finditer(body):
             tok = m.group(1)
             if tok in allowed or tok in pool:

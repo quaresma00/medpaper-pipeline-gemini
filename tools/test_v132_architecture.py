@@ -2621,6 +2621,210 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertFalse(res_single_fail.ok)
             self.assertIn("07_manuscript/results.md", res_single_fail.detail)
 
+    def test_19_thousand_grouping_lists_range_dash_parity_and_prose_context_numbers(self) -> None:
+        """Universal verification of Bug 8 (grouped thousands in prose lists/periods), Bug 9 (en-dash range_dash vs claims), and Bug 10 (fact context numbers & verified constants in prose)."""
+        from manuscript import sync_claims
+        from tables.threeline import write_table
+        from text import polish as text_polish
+        from wfcore import claims, registry
+        from wfcore.checks import Ctx
+        from wfcore.checks.numbers import NUM_RE, _offenders, _scrub, normalize_grouping, numbers_cross_match
+        from wfcore.state import State
+
+        pipe = registry.load()
+
+        # --- Bug 8: normalize_grouping handles comma-separated lists, fractions, and sentence-ending periods ---
+        self.assertEqual(
+            normalize_grouping("Counts were (1,381, 362, and 86) across 15,217, 18,018, and 16,746."),
+            "Counts were (1381, 362, and 86) across 15217, 18018, and 16746.",
+        )
+        self.assertEqual(normalize_grouping("Events occurred in 758/1,352, 56.1%."), "Events occurred in 758/1352, 56.1%.")
+        # Non-thousand lists and malformed groupings must STILL remain untouched
+        self.assertEqual(normalize_grouping("1, 2, 3"), "1, 2, 3")
+        self.assertEqual(normalize_grouping("1,234,56"), "1,234,56")
+        self.assertEqual(normalize_grouping("12,34,567"), "12,34,567")
+        self.assertEqual(
+            _offenders(
+                "Counts were (1,381, 362, and 86) in 16,746.",
+                {1381.0, 362.0, 86.0, 16746.0},
+                {"1381", "362", "86", "16746"},
+                set(),
+            ),
+            [],
+        )
+
+        # Bare 4-digit sample counts ("2015 cases") must NOT be scrubbed, while calendar grammar ("in 2015", "aged 45 years or older") IS scrubbed
+        self.assertEqual(
+            NUM_RE.findall(_scrub("From 2015 to 2023 and in 2018, adults aged 45 years or older contributed 2015 cases.")),
+            ["2015"],
+        )
+
+        # --- Bug 9 & Bug 10: Multi-wave en-dash ("2021–2023") + single-year/subgroup context numbers + verified protocol constants ---
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in ("01_protocol", "03_analysis/results", "04_tables/main", "07_manuscript", ".wf"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            st = State(proj, ".wf").create("medpaper", "1.32.0", "S09_results")
+
+            (proj / "01_protocol/protocol_final.md").write_text(
+                "# Protocol\n\nParticipants required at least 120 days of continuous follow-up.\n",
+                encoding="utf-8",
+            )
+            (proj / "03_analysis/results/number_allowlist.tsv").write_text(
+                "120\tconstant\t01_protocol/protocol_final.md\tMinimum continuous follow-up window defined in final protocol.\n",
+                encoding="utf-8",
+            )
+
+            results_payload = {
+                "prev_2015": {
+                    "context": {
+                        "outcome": "Hypertension control",
+                        "population": "Eligible adult cohort",
+                        "comparison": "Overall cohort",
+                        "model": "Survey-weighted proportion",
+                        "timepoint": "2015",
+                        "unit": "percentage",
+                        "denominator": "15,217 participants",
+                        "percentage_basis": "Available non-missing Eligible adult cohort observations",
+                    },
+                    "values": {"n_events": 1887, "n_nonmissing": 15217, "pct": 12.4},
+                },
+                "prev_2018": {
+                    "context": {
+                        "outcome": "Hypertension control",
+                        "population": "Eligible adult cohort",
+                        "comparison": "Overall cohort",
+                        "model": "Survey-weighted proportion",
+                        "timepoint": "2018",
+                        "unit": "percentage",
+                        "denominator": "18,018 participants",
+                        "percentage_basis": "Available non-missing Eligible adult cohort observations",
+                    },
+                    "values": {"n_events": 2847, "n_nonmissing": 18018, "pct": 15.8},
+                },
+                "prev_2021_2023": {
+                    "context": {
+                        "outcome": "Hypertension control",
+                        "population": "Eligible adult cohort",
+                        "comparison": "Overall cohort",
+                        "model": "Survey-weighted proportion",
+                        "timepoint": "2021-2023",
+                        "unit": "percentage",
+                        "denominator": "16,746 participants",
+                        "percentage_basis": "Available non-missing Eligible adult cohort observations",
+                    },
+                    "values": {"n_events": 3282, "n_nonmissing": 16746, "pct": 19.6},
+                },
+                "sub_bmi28_dose": {
+                    "context": {
+                        "outcome": "Hypertension control",
+                        "population": "Adults with BMI >= 28 kg/m2",
+                        "comparison": "100 mg vs 50 mg",
+                        "model": "Multivariable logistic regression",
+                        "timepoint": "2021-2023",
+                        "unit": "Adjusted odds ratio (95% CI)",
+                        "denominator": "1,381 overweight subgroup participants",
+                    },
+                    "values": {"aor": 1.48, "ci_low": 1.15, "ci_high": 1.91},
+                },
+            }
+            (proj / "03_analysis/results/main.json").write_text(json.dumps(results_payload, indent=2), encoding="utf-8")
+            self.assertEqual(sync_claims.main(["--project", str(proj), "--bootstrap-facts"]), 0)
+
+            # Build Table 1 for numbers_cross_match verification with grouped thousands across all 3 waves
+            tbl_path = proj / "04_tables/main/Table_1.xlsx"
+            write_table(
+                tbl_path,
+                sheet="Table 1",
+                title="Table 1. Longitudinal hypertension control across 2015, 2018, and 2021\u20132023.",
+                header=["Outcome", "2015 (n = 15,217)", "2018 (n = 18,018)", "2021\u20132023 (n = 16,746)"],
+                rows=[["Hypertension control, n (%)", "1,887 (12.4%)", "2,847 (15.8%)", "3,282 (19.6%)"]],
+                footnotes=["Values are count (percentage)."],
+            )
+            (proj / "01_protocol/artifact_plan.json").write_text(
+                json.dumps({"main_tables": [{"id": "Table 1", "sheet": "Table 1", "file": "04_tables/main/Table_1.xlsx"}], "main_figures": []}),
+                encoding="utf-8",
+            )
+
+            # Draft Results with:
+            # 1) Unbound lead-in containing calendar years, age cutoff, and verified protocol constant (120 days)
+            # 2) Joint 3-wave sentence with grouped thousands, single years ("2015", "2018"), and en-dash ("2021–2023")
+            # 3) Subgroup sentence with context-embedded numbers ("BMI >= 28 kg/m2", "100 mg vs 50 mg") + en-dash ("2021–2023")
+            s_lead = "From 2015 to 2023, analytic eligibility required participants aged 45 years or older with at least 120 days of follow-up."
+            s_waves = (
+                "In the Eligible adult cohort (Overall cohort), survey-weighted proportion of Hypertension control increased "
+                "from 1,887/15,217, 12.4% in 2015 and 2,847/18,018, 15.8% in 2018 to 3,282/16,746, 19.6% in 2021\u20132023 (Table 1)."
+            )
+            s_sub = (
+                "Among Adults with BMI >= 28 kg/m2, comparing 100 mg vs 50 mg in Multivariable logistic regression "
+                "during 2021\u20132023 yielded higher Hypertension control (adjusted odds ratio 1.48; 95% CI, 1.15 to 1.91)."
+            )
+            res_md_text = f"# Results\n\n{s_lead}\n\n{s_waves}\n\n{s_sub}\n"
+            (proj / "07_manuscript/results.md").write_text(res_md_text, encoding="utf-8")
+
+            # Verify ZERO blocking range_dash errors in polish.py AND automatic scaffold + ZERO validate_prose errors!
+            style_issues = text_polish.lint_style("07_manuscript/results.md", res_md_text)
+            self.assertFalse(
+                any(i["kind"] == "range_dash" and i["severity"] == "blocking" for i in style_issues),
+                msg=style_issues,
+            )
+
+            rc_scaf = sync_claims.main(["--project", str(proj), "--scaffold-claims"])
+            self.assertEqual(rc_scaf, 0, msg=(proj / "07_manuscript/claim_bindings.json").read_text(encoding="utf-8"))
+            self.assertEqual(claims.validate_prose(proj, "07_manuscript/results.md", res_md_text), [])
+            self.assertEqual(claims.validate_tables(proj, [tbl_path]), [])
+
+            # Verify numbers_cross_match succeeds on grouped thousands ("3,282" vs "3,282") and ignores years ("2015", "2018")
+            cm_res = numbers_cross_match(Ctx(pipe, st, proj, pipe.stage("S09_results"), {"check": "numbers_cross_match"}))
+            self.assertTrue(cm_res.ok, msg=cm_res.detail)
+
+            # Verify --reanchor smoothly adapts ASCII "2021-2023" observations when polished to en-dash "2021–2023"
+            cb_doc = json.loads((proj / "07_manuscript/claim_bindings.json").read_text(encoding="utf-8"))
+            mutated = 0
+            for r in cb_doc["claims"]:
+                if r.get("path") == "07_manuscript/results.md" and any("sub_bmi28_dose" in fid for fid in r.get("fact_ids", [])):
+                    target_fid = next(fid for fid in r["fact_ids"] if "sub_bmi28_dose" in fid)
+                    r["text"] = s_sub.replace("2021\u20132023", "2021-2023")
+                    r["context_evidence"][target_fid]["observations"]["timepoint"] = "2021-2023"
+                    mutated += 1
+            self.assertEqual(mutated, 1)
+            (proj / "07_manuscript/claim_bindings.json").write_text(json.dumps(cb_doc, indent=2), encoding="utf-8")
+            rc_re, info_re = sync_claims.sync_bindings(proj, only_file="07_manuscript/results.md", reanchor=True)
+            self.assertEqual(rc_re, 0, msg=info_re)
+            self.assertEqual(info_re["claims_reanchored"], 1)
+            cb_after = json.loads((proj / "07_manuscript/claim_bindings.json").read_text(encoding="utf-8"))
+            sub_after = next(r for r in cb_after["claims"] if r.get("path") == "07_manuscript/results.md" and any("sub_bmi28_dose" in fid for fid in r.get("fact_ids", [])))
+            target_fid = next(fid for fid in sub_after["fact_ids"] if "sub_bmi28_dose" in fid)
+            self.assertEqual(sub_after["context_evidence"][target_fid]["observations"]["timepoint"], "2021\u20132023")
+            self.assertEqual(claims.validate_prose(proj, "07_manuscript/results.md", res_md_text), [])
+
+            # Negative guard 1: unverified invented number in unbound sentence ("999 days") MUST still fail!
+            bad_md = res_md_text.replace("120 days", "999 days")
+            self.assertTrue(claims.validate_prose(proj, "07_manuscript/results.md", bad_md))
+
+            # Negative guard 2: context number ("28" or "100") placed into a table result-body cell MUST still fail!
+            write_table(
+                tbl_path,
+                sheet="Table 1",
+                title="Table 1. Longitudinal hypertension control.",
+                header=["Outcome", "2021\u20132023"],
+                rows=[["Hypertension control, Adjusted odds ratio (95% CI)", "100"]],
+                footnotes=["Values are aOR."],
+            )
+            bad_cb = {
+                "schema_version": 1,
+                "claims": [{
+                    "path": "04_tables/main/Table_1.xlsx",
+                    "sheet": "Table 1",
+                    "cell": "B3",
+                    "label_cells": ["A3"],
+                    "text": "100",
+                    "fact_ids": ["sub_bmi28_dose"],
+                }],
+            }
+            (proj / "07_manuscript/claim_bindings.json").write_text(json.dumps(bad_cb), encoding="utf-8")
+            self.assertTrue(claims.validate_tables(proj, [tbl_path]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
