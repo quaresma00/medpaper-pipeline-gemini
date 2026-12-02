@@ -152,10 +152,10 @@ def _scrub(text: str, *, table_non_result: bool = False) -> str:
     text = re.sub(r"\b[A-Za-z][A-Za-z0-9]*-\d+[A-Za-z]?\b", " ", text)  # codes, not measurements
     text = re.sub(r"^\s*#{1,6}\s.*$", " ", text, flags=re.M)
     text = re.sub(r"(?<![\d.])(?:80|85|90|95|97\.5|98|99)%\s*(?:CI|confidence\s+intervals?)\b", "CI", text, flags=re.I)
-    # Calendar year ranges and compound survey/cohort year lists (e.g. "2018 & 2021–2023", "waves 2015, 2018, and 2020")
+    # Calendar year ranges and compound survey/cohort year lists (including Oxford comma "2015, 2018, and 2020" or slash "2011/2013/2015")
     text = re.sub(
         r"\b(?:19|20)\d{2}(?:\s*(?:[-\u2013/]|to)\s*(?:19|20)?\d{2})?"
-        r"(?:\s*(?:,|&|and|or)\s*(?:19|20)\d{2}(?:\s*(?:[-\u2013/]|to)\s*(?:19|20)?\d{2})?)+\b",
+        r"(?:\s*(?:,\s*(?:&|and|or)\b|,|/|\b(?:and|or)\b|&)\s*(?:19|20)\d{2}(?:\s*(?:[-\u2013/]|to)\s*(?:19|20)?\d{2})?)+\b",
         " ",
         text,
         flags=re.I,
@@ -284,6 +284,17 @@ def _offenders(text: str, floats, strings, allowed, p_values=None, *, table_non_
     return bad
 
 
+def _strip_reference_chapter(text: str, rel: str) -> str:
+    """Blank out non-narrative # References / # Bibliography sections while preserving line numbers."""
+    if not rel.endswith("full_manuscript.md"):
+        return text
+    return re.sub(
+        r"(?ms)^\s{0,3}#\s+(?:References?|Bibliography)\s*#*\s*\n.*?(?=^\s{0,3}#\s+[^#\n]|\Z)",
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        text,
+    )
+
+
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
@@ -306,7 +317,7 @@ def numbers_have_provenance(ctx: Ctx) -> Result:
             f"no result files under {RESULTS_GLOB}",
             ["Analysis code must dump every reported statistic to JSON before any prose is written."],
         )
-    allowed = _allowlist(ctx) if (source in {"tables", "figures"} or rel.endswith(("methods.md", "supplementary_methods.md"))) else set()
+    allowed = _allowlist(ctx)
     if source == "tables":
         only_filter = str(ctx.spec.get("_only") or "").strip().casefold()
         verbose = bool(ctx.spec.get("_verbose"))
@@ -400,7 +411,7 @@ def numbers_have_provenance(ctx: Ctx) -> Result:
     if external_problems:
         limit = len(external_problems) if verbose else 8
         return Result(False, "numbers_have_provenance", "; ".join(external_problems[:limit]))
-    bad = _offenders(admin_scrub(masked, ctx.project, rel), floats, strings, allowed)
+    bad = _offenders(_strip_reference_chapter(admin_scrub(masked, ctx.project, rel), rel), floats, strings, allowed)
     if bad:
         limit = len(bad) if verbose else 10
         shown = "; ".join(f"line {ln}: {tok}" for ln, tok in bad[:limit])

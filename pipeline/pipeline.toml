@@ -652,6 +652,10 @@ path = "07_manuscript/introduction.md"
 check = "citekeys_resolve"
 paths = ["07_manuscript/introduction.md"]
 [[stage.gate]]
+check = "numbers_have_provenance"
+path = "07_manuscript/introduction.md"
+since = "1.32.0"
+[[stage.gate]]
 check = "literature_coverage"
 section = "introduction"
 [[stage.gate]]
@@ -768,6 +772,10 @@ paths = ["07_manuscript/full_manuscript.md", "07_manuscript/supplementary_method
 [[stage.gate]]
 check = "numbers_have_provenance"
 path = "07_manuscript/abstract.md"
+[[stage.gate]]
+check = "numbers_have_provenance"
+path = "07_manuscript/full_manuscript.md"
+since = "1.32.0"
 [[stage.gate]]
 check = "citekeys_resolve"
 paths = ["07_manuscript/full_manuscript.md"]

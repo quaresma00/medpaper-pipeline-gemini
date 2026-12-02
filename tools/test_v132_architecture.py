@@ -2825,6 +2825,133 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             (proj / "07_manuscript/claim_bindings.json").write_text(json.dumps(bad_cb), encoding="utf-8")
             self.assertTrue(claims.validate_tables(proj, [tbl_path]))
 
+    def test_20_full_manuscript_chapter_scoped_sourceclaims_and_protocol_constants(self) -> None:
+        """Universal Bug 11 verification: chapter-scoped & sentence-level sourceclaims.py + full_manuscript.md protocol constants + S14/S17 gate parity."""
+        from manuscript import sync_claims
+        from wfcore import claims, registry
+        from wfcore.checks import Ctx, load_all
+        from wfcore.checks.numbers import numbers_have_provenance
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        # Verify S14_introduction and S17_assemble now declare numbers_have_provenance
+        s14_checks = [g["check"] for g in pipe.stage("S14_introduction").gate]
+        s17_paths = [g.get("path") for g in pipe.stage("S17_assemble").gate if g["check"] == "numbers_have_provenance"]
+        self.assertIn("numbers_have_provenance", s14_checks)
+        self.assertIn("07_manuscript/full_manuscript.md", s17_paths)
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in ("01_protocol", "03_analysis/results", "07_manuscript", ".wf"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            st = State(proj, ".wf").create("medpaper", "1.32.0", "S19_human_review")
+
+            # Protocol documents design constants (28 regions, 24 months, age 65 policy threshold)
+            (proj / "01_protocol/protocol_final.md").write_text(
+                "# Protocol\n\nSampling covered 28 administrative regions with a 24-month assessment window and age 65 policy eligibility.\n",
+                encoding="utf-8",
+            )
+            (proj / "03_analysis/results/number_allowlist.tsv").write_text(
+                "28\tconstant\t01_protocol/protocol_final.md\tNumber of administrative regions in the national sampling frame.\n"
+                "24\tconstant\t01_protocol/protocol_final.md\tPreplanned 24-month clinical assessment lookback window.\n"
+                "65\tconstant\t01_protocol/protocol_final.md\tStatutory age 65 threshold for preventive care policy.\n",
+                encoding="utf-8",
+            )
+
+            (proj / "03_analysis/results/primary.json").write_text(
+                json.dumps({
+                    "main_or": {
+                        "context": {
+                            "outcome": "Preventive screening uptake",
+                            "population": "Eligible adult cohort",
+                            "comparison": "Post-policy vs pre-policy",
+                            "model": "Multivariable Poisson regression",
+                            "timepoint": "2021-2023",
+                            "unit": "Adjusted prevalence ratio (95% CI)",
+                            "denominator": "14,200 participants",
+                        },
+                        "values": {"apr": 1.36, "ci_low": 1.18, "ci_high": 1.57},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(sync_claims.main(["--project", str(proj), "--bootstrap-facts"]), 0)
+
+            intro_md = (
+                "# Introduction\n\n"
+                "Preventive care policies targeting adults at age 65 have expanded nationwide [@framework1995]. "
+                "Here we evaluated the 2015, 2018, and 2021\u20132023 waves in adults aged 45 years or older [@policy2020].\n"
+            )
+            methods_md = (
+                "# Methods\n\n"
+                "The longitudinal survey sampled 28 administrative regions across 2011/2013/2015/2018/2020 "
+                "among adults aged \u226545 years [@cohort2014]. "
+                "Outcomes were assessed within a 24-month window using robust Poisson models [@zou2004].\n"
+            )
+            res_sent = (
+                "In the Eligible adult cohort comparing Post-policy vs pre-policy, Multivariable Poisson regression "
+                "during 2021\u20132023 showed higher Preventive screening uptake (adjusted prevalence ratio 1.36; 95% CI, 1.18 to 1.57)."
+            )
+            results_md = f"# Results\n\n{res_sent}\n"
+            # Discussion paragraph has TWO sentences in the SAME paragraph:
+            # Sentence 1: our own bound study finding (has numbers, no [@citekey])
+            # Sentence 2: qualitative mechanistic discussion with [@mech2023] (no external numbers)
+            disc_own_sent = (
+                "In the Eligible adult cohort (Post-policy vs pre-policy), Multivariable Poisson regression in 2021\u20132023 "
+                "yielded Preventive screening uptake with an adjusted prevalence ratio of 1.36 (95% CI, 1.18 to 1.57)."
+            )
+            disc_md = (
+                "# Discussion\n\n"
+                f"{disc_own_sent} This finding aligns with behavioral health-service models in primary care [@mech2023].\n"
+            )
+            refs_md = (
+                "# References\n\n"
+                "1. Author A, et al. Cohort profile. Int J Epidemiol. 2014;43(1):61-68.\n"
+            )
+
+            (proj / "07_manuscript/introduction.md").write_text(intro_md, encoding="utf-8")
+            (proj / "07_manuscript/methods.md").write_text(methods_md, encoding="utf-8")
+            (proj / "07_manuscript/results.md").write_text(results_md, encoding="utf-8")
+            (proj / "07_manuscript/discussion.md").write_text(disc_md, encoding="utf-8")
+
+            self.assertEqual(sync_claims.main(["--project", str(proj), "--scaffold-claims"]), 0)
+
+            full_md = "\n\n".join(["# Abstract\n\nQualitative summary.", intro_md.strip(), methods_md.strip(), results_md.strip(), disc_md.strip(), refs_md.strip()]) + "\n"
+            (proj / "07_manuscript/full_manuscript.md").write_text(full_md, encoding="utf-8")
+            assembled_cb = claims.assembled_bindings(proj, full_md)
+            (proj / "07_manuscript/claim_bindings.json").write_text(json.dumps(assembled_cb, indent=2), encoding="utf-8")
+
+            # 1) S14 Introduction, S08 Methods, S16 Discussion, and S19 full_manuscript ALL pass cleanly!
+            for sid, rel_p in (
+                ("S14_introduction", "07_manuscript/introduction.md"),
+                ("S08_methods", "07_manuscript/methods.md"),
+                ("S16_discussion", "07_manuscript/discussion.md"),
+                ("S19_human_review", "07_manuscript/full_manuscript.md"),
+            ):
+                res_ok = numbers_have_provenance(Ctx(pipe, st, proj, pipe.stage(sid), {"path": rel_p}))
+                self.assertTrue(res_ok.ok, msg=f"{sid} ({rel_p}) failed: {res_ok.detail}")
+
+            # 2) Negative guard A: genuine unbound external cited number in Introduction or Discussion MUST be blocked at S14, S17, and S19!
+            bad_intro = intro_md + "\nA prior national survey reported a 42.7% uptake rate [@prior2022].\n"
+            (proj / "07_manuscript/introduction.md").write_text(bad_intro, encoding="utf-8")
+            res_bad_s14 = numbers_have_provenance(Ctx(pipe, st, proj, pipe.stage("S14_introduction"), {"path": "07_manuscript/introduction.md"}))
+            self.assertFalse(res_bad_s14.ok)
+            self.assertIn("source_claims", res_bad_s14.detail)
+
+            bad_full = full_md.replace(intro_md.strip(), bad_intro.strip())
+            (proj / "07_manuscript/full_manuscript.md").write_text(bad_full, encoding="utf-8")
+            res_bad_s19 = numbers_have_provenance(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {"path": "07_manuscript/full_manuscript.md"}))
+            self.assertFalse(res_bad_s19.ok)
+            self.assertIn("source_claims", res_bad_s19.detail)
+
+            # 3) Negative guard B: unprovenanced number in # Methods (not in results JSON and not in allowlist) MUST fail!
+            (proj / "07_manuscript/full_manuscript.md").write_text(full_md.replace("28 administrative regions", "999 administrative regions"), encoding="utf-8")
+            res_bad_meth = numbers_have_provenance(Ctx(pipe, st, proj, pipe.stage("S19_human_review"), {"path": "07_manuscript/full_manuscript.md"}))
+            self.assertFalse(res_bad_meth.ok)
+            self.assertIn("999", res_bad_meth.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

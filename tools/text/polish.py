@@ -910,7 +910,7 @@ def cmd_section(args) -> int:
             )
             return 2
         floats, strings, sources = results_pool(proj)
-        allowed = load_allowlist(proj) if rel.endswith(("methods.md", "supplementary_methods.md")) else set()
+        allowed = load_allowlist(proj)
         scrubbed_admin = admin_scrub(masked_text, proj, rel)
         if not sources and NUM_RE.search(_scrub(scrubbed_admin)):
             bad_no_pool = _offenders(scrubbed_admin, set(), set(), allowed)
