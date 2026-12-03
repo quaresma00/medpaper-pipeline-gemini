@@ -43,6 +43,9 @@ def cmd_show(args: argparse.Namespace) -> int:
     print(f"Title: {title}")
     for line in authorblock.render_author_lines(project):
         print(line)
+    if needs_sep:
+        for extra_line in authorblock.render_title_page_extra_lines(project):
+            print(extra_line)
     return 0
 
 

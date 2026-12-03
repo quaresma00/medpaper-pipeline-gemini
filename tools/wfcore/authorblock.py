@@ -61,7 +61,10 @@ def sync_author_profile(
         # Strip study-specific ethics/trial registration numbers while keeping reusable team identity & funding defaults
         reusable = {
             k: v for k, v in data.items()
-            if k in {"authors", "affiliations", "corresponding", "funding", "conflicts_of_interest", "acknowledgements"}
+            if k in {
+                "authors", "affiliations", "corresponding", "funding",
+                "conflicts_of_interest", "declarations_of_interest", "competing_interests", "acknowledgements",
+            }
         }
         atomic_json(prof, reusable)
         return 0, {"mode": "saved_profile", "profile": str(prof), "authors": len(reusable.get("authors", []))}
@@ -352,7 +355,10 @@ def validate_author_info(facts: object, *, strict: bool = True) -> list[str]:
             continue
         cname = str(item.get("name") or "").strip()
         email = str(item.get("email") or "").strip()
-        contact = str(item.get("address") or item.get("contact") or item.get("phone") or item.get("institution") or "").strip()
+        addr = str(item.get("address") or item.get("contact") or item.get("institution") or "").strip()
+        phone = str(item.get("phone") or item.get("tel") or item.get("telephone") or "").strip()
+        phone_fmt = phone if re.match(r"^(?:tel|phone)\b", phone, re.I) else (f"Tel: {phone}" if phone else "")
+        contact = f"{addr}; {phone_fmt}" if (addr and phone_fmt and phone not in addr) else (addr or phone_fmt)
         if len(cname) < 2:
             problems.append("corresponding author name is missing")
         elif author_names and cname.casefold() not in author_names:
@@ -436,6 +442,7 @@ def render_author_lines(project: Path) -> list[str]:
             author_tokens.append(f"{name}{star}")
             continue
         name = str(author.get("name") or author.get("full_name") or "").strip()
+        degrees = str(author.get("degrees") or author.get("degree") or author.get("qualifications") or "").strip()
         aff_refs = author.get("affiliations", author.get("affiliation"))
         if isinstance(aff_refs, (int, str)):
             aff_refs = [aff_refs]
@@ -447,7 +454,8 @@ def render_author_lines(project: Path) -> list[str]:
                 nums.append(mapped)
         star = "*" if name.casefold() in corr_names else ""
         badge = f" [{','.join(nums)}]" if nums else ""
-        author_tokens.append(f"{name}{badge}{star}")
+        display_name = f"{name}, {degrees}" if degrees else name
+        author_tokens.append(f"{display_name}{badge}{star}")
         norm_orcid = _normalize_orcid(author.get("orcid"))
         if norm_orcid and norm_orcid != "__INVALID__" and name.casefold() not in seen_orcids:
             orcid_tokens.append(f"{name}, {norm_orcid}")
@@ -469,7 +477,10 @@ def render_author_lines(project: Path) -> list[str]:
     for item in corr_list:
         cname = str(item.get("name", "")).strip()
         email = str(item.get("email", "")).strip()
-        contact = str(item.get("address") or item.get("contact") or item.get("phone") or item.get("institution") or "").strip()
+        addr = str(item.get("address") or item.get("contact") or item.get("institution") or "").strip()
+        phone = str(item.get("phone") or item.get("tel") or item.get("telephone") or "").strip()
+        phone_fmt = phone if re.match(r"^(?:tel|phone)\b", phone, re.I) else (f"Tel: {phone}" if phone else "")
+        contact = f"{addr}; {phone_fmt}" if (addr and phone_fmt and phone not in addr) else (addr or phone_fmt)
         seg = cname
         if contact:
             seg += f", {contact}"
@@ -481,20 +492,194 @@ def render_author_lines(project: Path) -> list[str]:
     return lines
 
 
+_TITLE_PAGE_META_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:number\s+of\s+references|reference\s+count|references)\s*:\s*\d+\b.*|"
+    r"(?:(?:abstract|main(?:\s+text)?|text|manuscript|total)\s+)?word\s+count\b[^:\n]*:\s*\S.*|"
+    r"(?:number\s+of\s+(?:tables?|figures?|supplementary\s+\w+)|tables?\s+and\s+figures?|display\s+items?)\s*:\s*\S.*|"
+    r"keywords\s*:\s*\S.*|"
+    r"article\s+type\s*:\s*\S.*"
+    r")\s*$",
+    re.I,
+)
+
+_STATEMENT_SPECS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("author_contributions", ("author_contributions", "contributions", "credit_roles", "credit"), "Author contributions"),
+    ("final_approval", ("final_approval", "author_approval"), "Author approval"),
+    (
+        "conflicts",
+        ("declarations_of_interest", "competing_interests", "conflicts_of_interest", "conflict_of_interest", "conflicts", "disclosures"),
+        None,
+    ),
+    ("funding", ("funding", "grants", "financial_support"), "Funding"),
+    ("ethics", ("ethics_approval", "ethical_approval", "ethics", "irb_approval"), "Ethical approval"),
+    ("consent", ("informed_consent", "patient_consent", "consent"), "Informed consent"),
+    ("acknowledgements", ("acknowledgements", "acknowledgments"), "Acknowledgements"),
+    ("data_availability", ("data_availability", "data_sharing"), "Data availability"),
+    ("registration", ("trial_registration", "clinical_trial_registration", "registration"), "Registration"),
+    ("guarantor", ("guarantor",), "Guarantor"),
+    ("prior_presentation", ("prior_presentation", "preprint"), "Prior presentation"),
+)
+
+_CONFLICT_KEY_LABELS = {
+    "declarations_of_interest": "Declarations of interest",
+    "competing_interests": "Competing interests",
+    "disclosures": "Disclosures",
+}
+
+
+def _format_statement_value(raw: object) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, str):
+        return _norm_ws(raw)
+    if isinstance(raw, list):
+        parts = [_format_statement_value(item) for item in raw]
+        return "; ".join(p for p in parts if p)
+    if isinstance(raw, dict):
+        items = []
+        for k, v in raw.items():
+            if isinstance(v, list):
+                fv = ", ".join(p for p in (_format_statement_value(x) for x in v) if p)
+            else:
+                fv = _format_statement_value(v)
+            if fv:
+                items.append(f"{str(k).strip()}: {fv}")
+        return "; ".join(items)
+    return _norm_ws(str(raw))
+
+
+def render_title_page_extra_lines(project: Path) -> list[str]:
+    """Render single-source title-page metadata and declarations from 00_input/author_info.json."""
+    path = project / AUTHOR_REL
+    if not path.is_file():
+        return []
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(facts, dict):
+        return []
+
+    nested_stmts: dict = {}
+    for sub_key in ("statements", "declarations"):
+        sub = facts.get(sub_key)
+        if isinstance(sub, dict):
+            nested_stmts.update(sub)
+
+    def _lookup(keys: tuple[str, ...]) -> tuple[str, str]:
+        for k in keys:
+            if k in facts:
+                val = _format_statement_value(facts[k])
+                if val:
+                    return k, val
+        for k in keys:
+            if k in nested_stmts:
+                val = _format_statement_value(nested_stmts[k])
+                if val:
+                    return k, val
+        return "", ""
+
+    custom_labels: dict[str, str] = {}
+    for cfg_rel in (TARGET_REL, REQ_REL):
+        cfg_p = project / cfg_rel
+        if cfg_p.is_file():
+            try:
+                cfg_doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(cfg_doc.get("title_page_labels"), dict):
+                    custom_labels.update({str(k).strip().casefold(): str(v).strip() for k, v in cfg_doc["title_page_labels"].items() if str(v).strip()})
+            except (OSError, json.JSONDecodeError):
+                pass
+    if isinstance(facts.get("title_page_labels"), dict):
+        custom_labels.update({str(k).strip().casefold(): str(v).strip() for k, v in facts["title_page_labels"].items() if str(v).strip()})
+
+    stmt_policy = facts.get("title_page_statements")
+    if stmt_policy is None:
+        for cfg_rel in (REQ_REL, TARGET_REL):
+            cfg_p = project / cfg_rel
+            if cfg_p.is_file():
+                try:
+                    cfg_doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    if "title_page_statements" in cfg_doc:
+                        stmt_policy = cfg_doc["title_page_statements"]
+                        break
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+    extra: list[str] = []
+    _, rt_val = _lookup(("running_title", "short_title", "running_head"))
+    if rt_val:
+        rt_label = custom_labels.get("running_title", "Running title")
+        extra.append(f"{rt_label}: {rt_val}")
+
+    include_slots: list[str] | None = None
+    if stmt_policy is False or (isinstance(stmt_policy, str) and stmt_policy.strip().casefold() in {"none", "false", "off"}):
+        include_slots = []
+    elif isinstance(stmt_policy, list):
+        alias_to_slot = {alias.casefold(): slot for slot, aliases, _ in _STATEMENT_SPECS for alias in (slot, *aliases)}
+        include_slots = []
+        for raw_s in stmt_policy:
+            mapped = alias_to_slot.get(str(raw_s).strip().casefold())
+            if mapped and mapped not in include_slots:
+                include_slots.append(mapped)
+    elif stmt_policy is True or (isinstance(stmt_policy, str) and stmt_policy.strip().casefold() in {"all", "true", "auto"}) or is_blinded(project):
+        include_slots = [slot for slot, _, _ in _STATEMENT_SPECS]
+
+    if include_slots:
+        spec_by_slot = {slot: (aliases, default_lbl) for slot, aliases, default_lbl in _STATEMENT_SPECS}
+        for slot in include_slots:
+            if slot not in spec_by_slot:
+                continue
+            aliases, default_lbl = spec_by_slot[slot]
+            matched_key, val = _lookup(aliases)
+            if not val:
+                continue
+            label = (
+                custom_labels.get(slot)
+                or custom_labels.get(matched_key.casefold())
+                or (_CONFLICT_KEY_LABELS.get(matched_key, "Conflicts of interest") if slot == "conflicts" else default_lbl)
+                or slot.replace("_", " ").capitalize()
+            )
+            if re.match(rf"^{re.escape(label)}\s*:", val, re.I):
+                extra.append(val)
+            else:
+                extra.append(f"{label}: {val}")
+
+    raw_custom = facts.get("title_page_extra") or facts.get("title_page_lines")
+    if isinstance(raw_custom, list):
+        for entry in raw_custom:
+            if isinstance(entry, str) and entry.strip():
+                extra.append(_norm_ws(entry))
+            elif isinstance(entry, dict):
+                lbl = str(entry.get("label", "")).strip()
+                val = _format_statement_value(entry.get("value"))
+                if lbl and val:
+                    extra.append(f"{lbl}: {val}")
+                elif val:
+                    extra.append(val)
+    elif isinstance(raw_custom, dict):
+        for lbl, raw_v in raw_custom.items():
+            val = _format_statement_value(raw_v)
+            if str(lbl).strip() and val:
+                extra.append(f"{str(lbl).strip()}: {val}")
+
+    return extra
+
+
 def render_title_page_markdown(project: Path, *, preserve_ref_count: bool = True) -> str:
     """Build deterministic title_page.md from the same single source."""
     title = resolve_manuscript_title(project)
     lines = render_author_lines(project)
-    existing_ref_line = ""
+    extra_lines = render_title_page_extra_lines(project)
+    preserved_meta: list[str] = []
     tp_path = project / TITLE_PAGE_MD_REL
     if preserve_ref_count and tp_path.is_file():
+        seen_meta: set[str] = set()
         for raw in tp_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if re.match(r"^\s*(?:number\s+of\s+references|reference\s+count|references)\s*:\s*\d+\b", raw, re.I):
-                existing_ref_line = raw.strip()
-                break
-    blocks = [f"# {title}", *lines]
-    if existing_ref_line:
-        blocks.append(existing_ref_line)
+            if _TITLE_PAGE_META_LINE_RE.match(raw):
+                cleaned = _norm_ws(raw)
+                key_prefix = cleaned.split(":", 1)[0].strip().casefold()
+                if key_prefix not in seen_meta:
+                    preserved_meta.append(cleaned)
+                    seen_meta.add(key_prefix)
+    blocks = [f"# {title}", *lines, *extra_lines, *preserved_meta]
     return "\n\n".join(blocks) + "\n"
 
 
@@ -558,7 +743,7 @@ def _docx_front_paragraphs(path: Path) -> tuple[str, list[str]]:
     for txt in paras[1:]:
         if txt.casefold() == "abstract":
             break
-        if re.match(r"^(?:number\s+of\s+references|reference\s+count|references)\s*:\s*\d+\b", txt, re.I):
+        if _TITLE_PAGE_META_LINE_RE.match(txt):
             continue
         rest.append(txt)
     return title, rest
@@ -587,6 +772,9 @@ def verify_author_placement(project: Path, stage_id: str) -> list[str]:
 
     expected_title = resolve_manuscript_title(project)
     expected_lines = [_norm_ws(line.replace("\u00a0", " ")) for line in render_author_lines(project)]
+    expected_tp_lines = expected_lines + [
+        _norm_ws(line.replace("\u00a0", " ")) for line in render_title_page_extra_lines(project)
+    ]
 
     tp_md = project / TITLE_PAGE_MD_REL
     if needs_sep:
@@ -659,7 +847,7 @@ def verify_author_placement(project: Path, stage_id: str) -> list[str]:
             problems.append("separate title_page.docx upload is required by blinding/guideline rule but missing from manifest")
         else:
             tp_title, tp_front = _docx_front_paragraphs(tp_files[0])
-            if _norm_ws(tp_title) != _norm_ws(expected_title) or tp_front != expected_lines:
+            if _norm_ws(tp_title) != _norm_ws(expected_title) or tp_front != expected_tp_lines:
                 problems.append(
                     "title_page.docx diverges from single-source 00_input/author_info.json; "
                     "run author_block.py sync and rebuild title_page.docx"

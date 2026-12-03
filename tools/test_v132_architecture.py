@@ -3063,6 +3063,177 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertFalse(res_hist_bad.ok)
             self.assertIn("R001.json", res_hist_bad.detail)
 
+    def test_22_universal_title_page_declarations_degrees_phone_and_metadata(self) -> None:
+        """Universal Bug 13 verification: double-blind & selective non-blinded single-source title page with degrees, address+phone, declarations, custom labels/extra lines, and preserved counts."""
+        from docx import Document
+        from wfcore import authorblock
+
+        def _write_docx_from_md(md_path: Path, docx_path: Path) -> None:
+            doc = Document()
+            for block in md_path.read_text(encoding="utf-8").split("\n\n"):
+                line = block.strip()
+                if not line:
+                    continue
+                if line.startswith("# "):
+                    doc.add_heading(line[2:].strip(), level=1)
+                else:
+                    doc.add_paragraph(line)
+            docx_path.parent.mkdir(parents=True, exist_ok=True)
+            doc.save(docx_path)
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in ("00_input", "07_manuscript", "08_submission/integration", "08_submission/bundle"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+
+            (proj / "07_manuscript/title.md").write_text(
+                "# Longitudinal Cardiovascular Risk Stratification in Primary Care\n",
+                encoding="utf-8",
+            )
+            author_payload = {
+                "authors": [
+                    {
+                        "name": "Elena Rostova",
+                        "degrees": "MD, PhD",
+                        "affiliations": [1, 2],
+                        "orcid": "0000-0002-1825-0097",
+                    },
+                    {
+                        "name": "Marcus Vance",
+                        "degrees": "MSc",
+                        "affiliations": [1],
+                        "orcid": None,
+                        "orcid_absent_reason": "Co-author has not registered an ORCID identifier.",
+                    },
+                ],
+                "affiliations": [
+                    "Department of Epidemiology, Institute of Clinical Medicine, Zurich, Switzerland",
+                    "Center for Preventive Cardiology, University Hospital, Zurich, Switzerland",
+                ],
+                "corresponding": {
+                    "name": "Elena Rostova",
+                    "address": "Department of Epidemiology, Ramistrasse 100, 8091 Zurich, Switzerland",
+                    "phone": "+41-44-634-0000",
+                    "email": "elena.rostova@example.org",
+                },
+                "running_title": "Cardiovascular Risk in Primary Care",
+                "author_contributions": {
+                    "Elena Rostova": ["Conceptualization", "Methodology", "Writing - original draft"],
+                    "Marcus Vance": ["Formal analysis", "Writing - review & editing"],
+                },
+                "final_approval": "All authors read and approved the final manuscript.",
+                "declarations_of_interest": "none.",
+                "funding": "Swiss National Science Foundation (Grant 32003B_200000).",
+                "ethics_approval": "Approved by the Cantonal Ethics Committee (KEK-ZH-2024-0108).",
+                "title_page_extra": [{"label": "Social media summary", "value": " Multivariable risk stratification improves preventive uptake."}],
+            }
+            (proj / "00_input/author_info.json").write_text(json.dumps(author_payload, indent=2), encoding="utf-8")
+
+            # --- Case A: Double-blind journal (anonymous main manuscript + full declaration title page + preserved counts) ---
+            (proj / "08_submission/target_journal.json").write_text(
+                json.dumps({
+                    "journal": "Journal of Preventive Public Health",
+                    "issn": "0000-1111",
+                    "blinded_main_manuscript": True,
+                    "guidelines_url": "https://example.org/guide",
+                }),
+                encoding="utf-8",
+            )
+            (proj / "08_submission/submission_requirements.json").write_text(
+                json.dumps({"required_upload_roles": ["manuscript", "title_page", "cover_letter"]}),
+                encoding="utf-8",
+            )
+
+            # Pre-seed dynamic count lines in title_page.md to ensure sync preserves them
+            tp_md = proj / "08_submission/integration/title_page.md"
+            tp_md.write_text("# Old\n\nWord count: 3,180\n\nNumber of references: 38\n", encoding="utf-8")
+
+            authorblock.sync_title_page_markdown(proj)
+            rendered_tp = tp_md.read_text(encoding="utf-8")
+            self.assertIn("Elena Rostova, MD, PhD [1,2]*", rendered_tp)
+            self.assertIn("Tel: +41-44-634-0000 (Email: elena.rostova@example.org)", rendered_tp)
+            self.assertIn("Running title: Cardiovascular Risk in Primary Care", rendered_tp)
+            self.assertIn("Author contributions: Elena Rostova: Conceptualization, Methodology, Writing - original draft", rendered_tp)
+            self.assertIn("Author approval: All authors read and approved the final manuscript.", rendered_tp)
+            self.assertIn("Declarations of interest: none.", rendered_tp)
+            self.assertIn("Funding: Swiss National Science Foundation", rendered_tp)
+            self.assertIn("Ethical approval: Approved by the Cantonal Ethics Committee", rendered_tp)
+            self.assertIn("Word count: 3,180", rendered_tp)
+            self.assertIn("Number of references: 38", rendered_tp)
+
+            # Build anonymous manuscript.docx and full title_page.docx
+            ms_docx = proj / "08_submission/bundle/manuscript.docx"
+            tp_docx = proj / "08_submission/bundle/title_page.docx"
+            doc_ms = Document()
+            doc_ms.add_heading("Longitudinal Cardiovascular Risk Stratification in Primary Care", level=1)
+            doc_ms.add_heading("Abstract", level=1)
+            doc_ms.add_paragraph("Anonymous double-blind abstract text.")
+            doc_ms.core_properties.author = ""
+            doc_ms.core_properties.last_modified_by = ""
+            doc_ms.save(ms_docx)
+            _write_docx_from_md(tp_md, tp_docx)
+
+            (proj / "08_submission/bundle/manifest.json").write_text(
+                json.dumps({
+                    "items": [
+                        {"role": "manuscript", "file": "08_submission/bundle/manuscript.docx", "upload": True},
+                        {"role": "title_page", "file": "08_submission/bundle/title_page.docx", "upload": True},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(authorblock.verify_author_placement(proj, "S23_package"), [])
+
+            # Tampering with declaration text in title_page.md MUST trigger single-source divergence!
+            tp_md.write_text(rendered_tp.replace("Declarations of interest: none.", "Declarations of interest: paid consultant."), encoding="utf-8")
+            errs_tamper = authorblock.verify_author_placement(proj, "S23_package")
+            self.assertTrue(any("diverges from single-source" in e for e in errs_tamper), msg=errs_tamper)
+
+            # --- Case B: Non-blinded journal with separate title page & selective custom-labelled statements ---
+            (proj / "08_submission/guidelines_extract.md").write_text(
+                "Source: https://example.org/guide\nUpload a separate Title Page containing author details and Disclosures.\n",
+                encoding="utf-8",
+            )
+            (proj / "08_submission/target_journal.json").write_text(
+                json.dumps({
+                    "journal": "Annals of Clinical Practice",
+                    "issn": "0000-2222",
+                    "blinded_main_manuscript": False,
+                    "guidelines_url": "https://example.org/guide",
+                    "title_page_statements": ["conflicts", "funding"],
+                    "title_page_labels": {"conflicts": "Disclosures"},
+                }),
+                encoding="utf-8",
+            )
+            (proj / "08_submission/submission_requirements.json").write_text(
+                json.dumps({
+                    "required_upload_roles": ["manuscript", "title_page"],
+                    "separate_title_page": {
+                        "status": "required",
+                        "source": "https://example.org/guide",
+                        "locator": "Submission items",
+                        "quote": "Upload a separate Title Page containing author details and Disclosures.",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            authorblock.sync_title_page_markdown(proj)
+            tp_nb_text = tp_md.read_text(encoding="utf-8")
+            self.assertIn("Disclosures: none.", tp_nb_text)
+            self.assertIn("Funding: Swiss National Science Foundation", tp_nb_text)
+            self.assertNotIn("Ethical approval:", tp_nb_text)
+
+            # Non-blinded manuscript.docx carries ONLY core author lines before Abstract, while title_page.docx carries core + selected declarations
+            doc_ms2 = Document()
+            doc_ms2.add_heading("Longitudinal Cardiovascular Risk Stratification in Primary Care", level=1)
+            for core_line in authorblock.render_author_lines(proj):
+                doc_ms2.add_paragraph(core_line)
+            doc_ms2.add_heading("Abstract", level=1)
+            doc_ms2.add_paragraph("Non-blinded abstract text.")
+            doc_ms2.save(ms_docx)
+            _write_docx_from_md(tp_md, tp_docx)
+            self.assertEqual(authorblock.verify_author_placement(proj, "S23_package"), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
