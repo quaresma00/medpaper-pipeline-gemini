@@ -1311,5 +1311,6 @@ globs = [
   "08_submission/bundle/**",
   "08_submission/evidence/**",
   "08_submission/releases/**",
+  "08_submission/*/*",
   "01_protocol/prototypes/**",
 ]

@@ -35,29 +35,41 @@ def _h1s(text: str) -> list[tuple[str, int]]:
             for m in re.finditer(r"(?m)^#\s+([^#\n].*)$", text)]
 
 
-def _figure_ids(ctx: Ctx) -> list[str] | None:
+def _figure_ids(ctx: Ctx, scope: str = "main", *, journal_layer: bool = False) -> list[str] | None:
     path = ctx.p("01_protocol/artifact_plan.json")
+    if journal_layer and ctx.p("08_submission/integration/artifact_plan.json").is_file():
+        path = ctx.p("08_submission/integration/artifact_plan.json")
     if not path.is_file():
         return None
     try:
         plan = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return None
+    groups = {"main": ("main_figures",), "supp": ("supp_figures",), "all": ("main_figures", "supp_figures")}.get(
+        scope, ("main_figures",)
+    )
     return [str(item.get("id", "")).strip()
-            for group in ("main_figures", "supp_figures")
+            for group in groups
             for item in plan.get(group, []) if str(item.get("id", "")).strip()]
 
 
 def _canon_figure_id(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip().rstrip(".")).casefold()
+    from ..figurelegends import canon_figure_id
+    return canon_figure_id(value)
 
 
 def _markdown_legend_problems(text: str, expected: list[str], cap: int) -> list[str]:
+    from ..figurelegends import find_supplementary_legend_leaks, is_supplementary_figure_id
     section = re.search(r"(?ms)^#\s+Figure legends\s*$\n?(.*)\Z", text)
     if section is None:
         return ["Figure legends section cannot be parsed"]
     body = section.group(1)
-    matches = list(re.finditer(r"(?mi)^#{2,6}\s+(Figure\s+S?\d+)\.?\s*(.*)$", body))
+    matches = list(
+        re.finditer(
+            r"(?mi)^#{2,6}\s+((?:Supplementary\s+|Supplemental\s+|Suppl\.?\s+)?(?:e[- ]?Fig(?:ure)?\.?\s*\d+|Fig(?:ure)?\.?\s*S?\d+))\.?\s*(.*)$",
+            body,
+        )
+    )
     blocks: dict[str, tuple[int, int]] = {}
     for i, match in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
@@ -66,6 +78,13 @@ def _markdown_legend_problems(text: str, expected: list[str], cap: int) -> list[
             len(content), len(re.findall(r"\b[A-Za-z][A-Za-z0-9'-]*\b", content)))
     wanted = {_canon_figure_id(x): x for x in expected}
     problems: list[str] = []
+    if not any(is_supplementary_figure_id(x) for x in expected):
+        leaks = find_supplementary_legend_leaks(body)
+        if leaks:
+            problems.append(
+                "supplementary figure legend(s) must not appear in the main manuscript Figure legends "
+                f"({', '.join(leaks)}); place supplementary figures and their legends in one unified Supplementary Figures DOCX/PDF"
+            )
     seen = [_canon_figure_id(match.group(1)) for match in matches]
     duplicates = sorted({item for item in seen if seen.count(item) > 1})
     if duplicates:
@@ -220,7 +239,13 @@ def manuscript_structure(ctx: Ctx) -> Result:
         ref_block = text[positions["references"]:ref_block_end]
         if "{#refs}" not in ref_block and not re.search(r"(?m)^\s*\d+[.)]\s+", ref_block):
             problems.append("References section has neither a Pandoc refs placeholder nor a rendered list")
-    planned = _figure_ids(ctx)
+    leg_scope = "main"
+    if journal_layer and ctx.p("08_submission/docx_style.json").is_file():
+        try:
+            leg_scope = str(ctx.read_json("08_submission/docx_style.json").get("figure_legend_scope", "main"))
+        except Exception:
+            leg_scope = "main"
+    planned = _figure_ids(ctx, scope=leg_scope, journal_layer=journal_layer)
     if planned is None:
         problems.append("01_protocol/artifact_plan.json is missing or invalid")
     elif "figure legends" in positions:
@@ -327,6 +352,7 @@ def _docx_text(root) -> str:
 
 
 def _docx_legend_problems(root, expected: list[str], cap: int) -> list[str]:
+    from ..figurelegends import find_supplementary_legend_leaks, is_supplementary_figure_id
     paragraphs: list[tuple[str, str]] = []
     for p in root.findall(".//w:p", NS):
         text = "".join(t.text or "" for t in p.findall(".//w:t", NS)).strip()
@@ -342,7 +368,11 @@ def _docx_legend_problems(root, expected: list[str], cap: int) -> list[str]:
     headings = []
     for i in range(start, len(paragraphs)):
         text, style_id = paragraphs[i]
-        match = re.match(r"^(Figure\s+S?\d+)\.?\s*(.*)$", text, re.I)
+        match = re.match(
+            r"^((?:Supplementary\s+|Supplemental\s+|Suppl\.?\s+)?(?:e[- ]?Fig(?:ure)?\.?\s*\d+|Fig(?:ure)?\.?\s*S?\d+))\.?\s*(.*)$",
+            text,
+            re.I,
+        )
         if match and style_id == "SectionHeading":
             headings.append((i, match.group(1), match.group(2)))
     blocks: dict[str, tuple[int, int]] = {}
@@ -353,6 +383,14 @@ def _docx_legend_problems(root, expected: list[str], cap: int) -> list[str]:
             len(content), len(re.findall(r"\b[A-Za-z][A-Za-z0-9'-]*\b", content)))
     wanted = {_canon_figure_id(x): x for x in expected}
     problems: list[str] = []
+    if not any(is_supplementary_figure_id(x) for x in expected):
+        sec_text = "\n\n".join(v for v, _ in paragraphs[start:])
+        leaks = find_supplementary_legend_leaks(sec_text)
+        if leaks:
+            problems.append(
+                "DOCX supplementary figure legend(s) must not appear in the main manuscript Figure legends "
+                f"({', '.join(leaks)}); compile supplementary figures + legends into one separate DOCX/PDF"
+            )
     seen = [_canon_figure_id(item[1]) for item in headings]
     duplicates = sorted({item for item in seen if seen.count(item) > 1})
     if duplicates:
@@ -484,11 +522,16 @@ def _audit_docx(path: Path, style: dict, role: str,
             problems.extend(f"{path.name}: {problem}" for problem in
                             _docx_legend_problems(root, planned_figures, legend_cap))
         if project is not None:
+            from ..figurelegends import docx_figure_legends_starts_on_new_page
             from ..submissionlayout import (
                 display_placement_policy,
                 docx_embedded_media_problems,
                 docx_table_placement_problems,
             )
+            if not docx_figure_legends_starts_on_new_page(root, project):
+                problems.append(
+                    f"{path.name}: Figure legends must start on a new page rather than continuing immediately after References"
+                )
             fig_mode, tbl_mode, pol_problems = display_placement_policy(project)
             problems.extend(pol_problems)
             problems.extend(docx_embedded_media_problems(path, allow_embedded_figures=(fig_mode == "embedded_in_text")))
@@ -529,8 +572,8 @@ def docx_bundle_ready(ctx: Ctx) -> Result:
     ))
     if not source_check.ok:
         problems.append(source_check.detail)
-    planned = _figure_ids(ctx)
-    if planned is None:
+    default_scope = str(style.get("figure_legend_scope", "main"))
+    if _figure_ids(ctx, scope="all", journal_layer=True) is None:
         problems.append("01_protocol/artifact_plan.json is missing or invalid")
     for item in manifest.get("items", []):
         if item.get("upload", True) is False:
@@ -542,7 +585,9 @@ def docx_bundle_ready(ctx: Ctx) -> Result:
         if role in TEXT_ROLES and path.suffix.casefold() != ".docx":
             problems.append(f"{role}: narrative upload must be DOCX, got {path.name}")
         if path.suffix.casefold() == ".docx":
-            problems.extend(_audit_docx(path, style, role, planned,
+            item_scope = str(item.get("legend_scope", default_scope))
+            wanted = _figure_ids(ctx, scope=item_scope, journal_layer=True) if role in {"manuscript", "figure_legends"} else None
+            problems.extend(_audit_docx(path, style, role, wanted,
                                         check_limit(ctx), project=ctx.project))
     from ..authorblock import expected_narrative_roles
     for role in [name for name in expected_narrative_roles(ctx.project) if name in TEXT_ROLES]:

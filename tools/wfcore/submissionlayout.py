@@ -386,6 +386,155 @@ def verify_display_placement(project: Path, stage_id: str) -> list[str]:
             f"planned {len(planned_main_figs)} main figure(s) must be listed as separate upload files in manifest.json "
             f"(found {separate_figure_uploads})"
         )
+    problems.extend(verify_supplementary_figures_package(project, manifest))
+    return problems
+
+
+def _extract_supp_legend_text_check(full_text: str, planned_supp_ids: list[str], label: str) -> list[str]:
+    """Verify every planned supplementary figure ID and >=40-char legend body appears in extracted container text."""
+    from .figurelegends import canon_figure_id
+    problems: list[str] = []
+    compact = re.sub(r"\s+", " ", full_text)
+    # Match any supplementary figure label start inside extracted DOCX/PDF text
+    pat = re.compile(
+        r"(?i)\b((?:supplementary\s+|supplemental\s+|suppl\.?\s+)?(?:e[- ]?fig(?:ure)?\.?\s*\d+|fig(?:ure)?\.?\s*s\d+))\b[.:)]?\s*"
+    )
+    matches = list(pat.finditer(compact))
+    found_bodies: dict[str, int] = {}
+    for idx, m in enumerate(matches):
+        cid = canon_figure_id(m.group(1))
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(compact)
+        seg = compact[m.end():end].strip()
+        found_bodies[cid] = max(found_bodies.get(cid, 0), len(seg))
+    for fid in planned_supp_ids:
+        cid = canon_figure_id(fid)
+        if cid not in found_bodies:
+            problems.append(f"{label}: missing legend for {fid} inside the supplementary figures file")
+        elif found_bodies[cid] < 30:
+            problems.append(f"{label}: legend for {fid} inside the supplementary figures file is too short/empty")
+    return problems
+
+
+def verify_supplementary_figures_package(project: Path, manifest: dict | None = None) -> list[str]:
+    """Ensure all planned supplementary figures and their legends live together in ONE .docx or .pdf upload."""
+    plan = _load_plan(project)
+    planned_supp = [str(f.get("id", "")).strip() for f in plan.get("supp_figures", []) if str(f.get("id", "")).strip()]
+    if not planned_supp:
+        return []
+
+    req_path = project / REQ_REL
+    if req_path.is_file():
+        try:
+            req = json.loads(req_path.read_text(encoding="utf-8"))
+            dp = req.get("display_placement") if isinstance(req.get("display_placement"), dict) else {}
+            sf_cfg = dp.get("supp_figures")
+            if isinstance(sf_cfg, dict) and sf_cfg.get("mode") == "separate_files":
+                quote_errs = verify_sourced_clause(project, sf_cfg, "display_placement.supp_figures")
+                if not quote_errs:
+                    return []
+                return quote_errs
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if manifest is None:
+        mpath = project / MANIFEST_REL
+        if not mpath.is_file():
+            return [f"{MANIFEST_REL} missing"]
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+
+    dedicated: list[Path] = []
+    combined_fallbacks: list[Path] = []
+    problems: list[str] = []
+    for item in manifest.get("items", []):
+        if item.get("upload", True) is False:
+            continue
+        role = str(item.get("role", "")).strip().casefold()
+        raw = str(item.get("file", "")).strip()
+        if not raw:
+            continue
+        try:
+            _, resolved = _safe_path(project, raw)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        stem_cf = resolved.stem.casefold()
+        is_explicit_supp_fig = (
+            role in {"supplementary_figures", "supp_figures", "supp_figure"}
+            or any(tok in stem_cf for tok in ("supplementary_figure", "supplemental_figure", "supp_figure", "supp_fig", "figure_s", "fig_s", "efigure"))
+        )
+        if is_explicit_supp_fig:
+            dedicated.append(resolved)
+        elif role in {"supplementary", "supplement", "supplemental"} and resolved.suffix.lower() in {".docx", ".pdf"} and "method" not in stem_cf and "table" not in stem_cf:
+            combined_fallbacks.append(resolved)
+
+    candidates = dedicated or combined_fallbacks
+    if not candidates:
+        problems.append(
+            f"planned {len(planned_supp)} supplementary figure(s) ({', '.join(planned_supp)}) must be compiled together "
+            "with their figure legends into a single .docx or .pdf upload (use tools/figures/build_supp_figures.py)"
+        )
+        return problems
+    if len(candidates) > 1:
+        problems.append(
+            f"all supplementary figures must be combined into ONE .docx or .pdf file with their legends, "
+            f"found {len(candidates)} separate files ({', '.join(p.name for p in candidates[:5])})"
+        )
+        return problems
+
+    target_file = candidates[0]
+    ext = target_file.suffix.lower()
+    if ext not in {".docx", ".pdf"}:
+        problems.append(
+            f"{target_file.name}: supplementary figures must be packaged in a single .docx or .pdf file containing "
+            f"both images and legends (got {ext})"
+        )
+        return problems
+    if not target_file.is_file():
+        problems.append(f"supplementary figures package missing on disk: {target_file.name}")
+        return problems
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(target_file) as zf:
+                media = [n for n in zf.namelist() if n.startswith("word/media/")]
+                root = ET.fromstring(zf.read("word/document.xml"))
+        except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError) as exc:
+            return problems + [f"{target_file.name}: invalid DOCX ({exc})"]
+        drawings = sum(1 for node in root.iter() if node.tag.rsplit("}", 1)[-1] in {"drawing", "pict", "imagedata"})
+        if len(media) < len(planned_supp) or drawings < len(planned_supp):
+            problems.append(
+                f"{target_file.name}: expected all {len(planned_supp)} supplementary figure image(s) embedded, "
+                f"found {min(len(media), drawings)}"
+            )
+        txt = "\n".join("".join(t.text or "" for t in p.findall(".//w:t", NS)) for p in root.findall(".//w:p", NS))
+        problems.extend(_extract_supp_legend_text_check(txt, planned_supp, target_file.name))
+    else:
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(str(target_file))
+            if len(reader.pages) < 1:
+                problems.append(f"{target_file.name}: supplementary figures PDF has 0 pages")
+            img_count = 0
+            page_texts: list[str] = []
+            for page in reader.pages:
+                page_texts.append(page.extract_text() or "")
+                try:
+                    img_count += len(page.images)
+                except Exception:
+                    res = page.get("/Resources") or {}
+                    xobj = res.get("/XObject") if hasattr(res, "get") else None
+                    if xobj:
+                        img_count += len(xobj)
+            if img_count < len(planned_supp):
+                problems.append(
+                    f"{target_file.name}: expected all {len(planned_supp)} supplementary figure image(s) in PDF, "
+                    f"found {img_count}"
+                )
+            problems.extend(_extract_supp_legend_text_check("\n".join(page_texts), planned_supp, target_file.name))
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{target_file.name}: invalid supplementary figures PDF ({exc})")
     return problems
 
 

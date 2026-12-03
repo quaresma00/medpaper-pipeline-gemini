@@ -220,4 +220,9 @@ def verify_portal(project: Path) -> list[str]:
 def write_portal(project: Path) -> dict:
     payload = build_portal(project)
     atomic_json(project / PORTAL, payload)
+    from .packagefreeze import sync_journal_package_dir
+    try:
+        sync_journal_package_dir(project)
+    except (OSError, ValueError):
+        pass
     return payload

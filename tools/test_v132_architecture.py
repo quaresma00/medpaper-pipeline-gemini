@@ -3685,6 +3685,272 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             )
             self.assertEqual(delta.classify(proj, rev_b)["class"], "scientific")
 
+    def test_25_journal_package_folder_main_legend_pagebreak_and_unified_supp_figures(self) -> None:
+        """Verify: (1) journal-named live submission folder, (2) main DOCX Figure legends on new page & free of supp legends, (3) all supp figures + legends in one DOCX or PDF."""
+        import zipfile
+        from xml.etree import ElementTree as ET
+        from docx import Document
+        from figures import build_supp_figures
+        from manuscript import assemble, build_docx
+        from PIL import Image
+        from test_source_aligned import DEFAULT_STYLE
+        from wfcore import figurelegends, packagecontent, packagefreeze, registry, submissionlayout
+        from wfcore.checks import Ctx, get as get_check, load_all
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in (
+                "00_input",
+                "01_protocol",
+                "04_tables/main",
+                "05_figures/out",
+                "06_refs",
+                "07_manuscript",
+                "08_submission/integration",
+                "08_submission/bundle",
+                "08_submission/evidence",
+                ".wf",
+            ):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            state = State(proj).create("medpaper", "1.32.0", "S23_package")
+
+            # Create synthetic main figure and 2 supplementary figures
+            Image.new("RGB", (900, 600), (240, 245, 250)).save(proj / "05_figures/out/Figure_1.png")
+            Image.new("RGB", (900, 620), (245, 250, 240)).save(proj / "05_figures/out/Figure_S1.png")
+            Image.new("RGB", (900, 580), (250, 245, 240)).save(proj / "05_figures/out/Figure_S2.png")
+
+            plan_doc = {
+                "main_figures": [{"id": "Figure 1", "file": "05_figures/out/Figure_1.png"}],
+                "main_tables": [],
+                "supp_figures": [
+                    {"id": "Figure S1", "file": "05_figures/out/Figure_S1.png"},
+                    {"id": "Figure S2", "file": "05_figures/out/Figure_S2.png"},
+                ],
+                "supp_tables": [],
+            }
+            (proj / "01_protocol/artifact_plan.json").write_text(json.dumps(plan_doc, indent=2), encoding="utf-8")
+            (proj / "08_submission/integration/artifact_plan.json").write_text(json.dumps(plan_doc, indent=2), encoding="utf-8")
+
+            # 05_figures/legends.md holds BOTH main and supplementary legends
+            (proj / "05_figures/legends.md").write_text(
+                "# Figure legends\n\n"
+                "## Figure 1.\n"
+                "Primary cumulative incidence curves across baseline clinical risk strata over 36 months.\n\n"
+                "## Figure S1.\n"
+                "Directed acyclic graph and cohort selection flow across participating clinical centers.\n\n"
+                "## Figure S2.\n"
+                "Restricted cubic spline dose-response sensitivity curves across alternative exposure cutoffs.\n",
+                encoding="utf-8",
+            )
+            (proj / "07_manuscript/title.md").write_text("# Prospective Risk Stratification in Outpatient Care\n", encoding="utf-8")
+            (proj / "07_manuscript/abstract.md").write_text("# Abstract\n\nStructured clinical cohort summary.\n", encoding="utf-8")
+            (proj / "07_manuscript/keywords.md").write_text("Keywords: epidemiology, cohort, risk stratification, prognosis\n", encoding="utf-8")
+            (proj / "07_manuscript/introduction.md").write_text("# Introduction\n\nClinical context [@smith2024].\n", encoding="utf-8")
+            (proj / "07_manuscript/methods.md").write_text("# Methods\n\nCohort protocol [@smith2024].\n", encoding="utf-8")
+            (proj / "07_manuscript/results.md").write_text("# Results\n\nPrimary findings are shown in Figure 1, Figure S1, and Figure S2.\n", encoding="utf-8")
+            (proj / "07_manuscript/discussion.md").write_text("# Discussion\n\nClinical implications [@smith2024].\n", encoding="utf-8")
+            (proj / "06_refs/refs.bib").write_text(
+                "@article{smith2024,\n  author={Smith, A.},\n  title={Cohort methods},\n  journal={Med J},\n  year={2024}\n}\n",
+                encoding="utf-8",
+            )
+
+            # --- Requirement 2A: assemble.py keeps ONLY main Figure 1 in full_manuscript.md (strips Figure S1 & S2) ---
+            assembled_md = assemble.assemble(proj)
+            (proj / "07_manuscript/full_manuscript.md").write_text(assembled_md, encoding="utf-8")
+            self.assertIn("## Figure 1.", assembled_md)
+            self.assertNotIn("Figure S1.", assembled_md)
+            self.assertNotIn("Directed acyclic graph", assembled_md)
+            ms_struct_ok = get_check("manuscript_structure")(Ctx(pipe, state, proj, pipe.stage("S17_assemble"), {"path": "07_manuscript/full_manuscript.md"}))
+            self.assertTrue(ms_struct_ok.ok, msg=ms_struct_ok.detail)
+
+            # Negative guard 2A: leaking Figure S1 into main manuscript '# Figure legends' MUST fail manuscript_structure!
+            leaked_md = assembled_md + "\n## Figure S1.\nDirected acyclic graph and cohort selection flow across participating clinical centers.\n"
+            (proj / "07_manuscript/full_manuscript.md").write_text(leaked_md, encoding="utf-8")
+            ms_struct_bad = get_check("manuscript_structure")(Ctx(pipe, state, proj, pipe.stage("S17_assemble"), {"path": "07_manuscript/full_manuscript.md"}))
+            self.assertFalse(ms_struct_bad.ok)
+            self.assertIn("supplementary figure legend", ms_struct_bad.detail)
+            (proj / "07_manuscript/full_manuscript.md").write_text(assembled_md, encoding="utf-8")
+            (proj / "08_submission/integration/full_manuscript.md").write_text(assembled_md, encoding="utf-8")
+
+            # --- Requirement 2B: build_docx.py puts '# Figure legends' on a NEW PAGE in manuscript.docx ---
+            (proj / "08_submission/target_journal.json").write_text(
+                json.dumps({
+                    "journal": "Journal of Translational Clinical Medicine",
+                    "issn": "1234-5678",
+                    "blinded_main_manuscript": True,
+                }),
+                encoding="utf-8",
+            )
+            style_cfg = {
+                **DEFAULT_STYLE,
+                "source": "Journal of Translational Clinical Medicine author instructions",
+                "fallbacks": [],
+            }
+            style_path = proj / "08_submission/docx_style.json"
+            style_path.write_text(json.dumps(style_cfg, indent=2), encoding="utf-8")
+            ms_docx = proj / "08_submission/bundle/manuscript.docx"
+
+            old_env = os.environ.get("MEDPAPER_PROJECT")
+            os.environ["MEDPAPER_PROJECT"] = str(proj)
+            try:
+                rc_ms = build_docx.main([
+                    "build",
+                    "--kind", "manuscript",
+                    "--input", str(proj / "08_submission/integration/full_manuscript.md"),
+                    "--output", str(ms_docx),
+                    "--style-config", str(style_path),
+                    "--bibliography", str(proj / "06_refs/refs.bib"),
+                    "--csl", "vancouver",
+                ])
+                self.assertEqual(rc_ms, 0)
+                with zipfile.ZipFile(ms_docx) as zf:
+                    root_xml = ET.fromstring(zf.read("word/document.xml"))
+                self.assertTrue(figurelegends.docx_figure_legends_starts_on_new_page(root_xml, proj))
+
+                # Negative guard 2B: stripping the page break before Figure legends MUST fail audit_docx!
+                no_brk_docx = proj / "08_submission/bundle/no_break_ms.docx"
+                doc_nb = Document(ms_docx)
+                for p in doc_nb.paragraphs:
+                    for br in list(p._p.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}br")):
+                        br.getparent().remove(br)
+                doc_nb.save(no_brk_docx)
+                nb_probs = build_docx.audit_docx(no_brk_docx, build_docx.load_style(style_path), "manuscript", ["Figure 1"], 300)
+                self.assertTrue(any("Figure legends must start on a new page" in x for x in nb_probs), msg=nb_probs)
+                no_brk_docx.unlink()
+
+                # --- Requirement 3: All supplementary figures + legends compiled into ONE DOCX or ONE PDF ---
+                supp_docx = proj / "08_submission/bundle/Supplemental_File_1_Supplementary_Figures.docx"
+                self.assertEqual(
+                    build_supp_figures.main([
+                        "--project", str(proj),
+                        "--output", str(supp_docx),
+                        "--style-config", str(style_path),
+                    ]),
+                    0,
+                )
+                shutil.copy2(proj / "05_figures/out/Figure_1.png", proj / "08_submission/bundle/Figure_1.png")
+
+                # Manifest with DOCX unified supplementary figures
+                manifest_docx = {
+                    "items": [
+                        {
+                            "role": "manuscript",
+                            "file": "08_submission/bundle/manuscript.docx",
+                            "source_files": ["08_submission/integration/full_manuscript.md"],
+                            "required_by": "Guide > Main manuscript",
+                            "upload": True,
+                        },
+                        {
+                            "role": "figure",
+                            "file": "08_submission/bundle/Figure_1.png",
+                            "source_files": ["05_figures/out/Figure_1.png"],
+                            "required_by": "Guide > Main figures",
+                            "upload": True,
+                        },
+                        {
+                            "role": "supplementary_figures",
+                            "file": "08_submission/bundle/Supplemental_File_1_Supplementary_Figures.docx",
+                            "source_files": ["05_figures/out/Figure_S1.png", "05_figures/out/Figure_S2.png", "05_figures/legends.md"],
+                            "required_by": "Guide > Supplemental files",
+                            "upload": True,
+                        },
+                    ]
+                }
+                (proj / "08_submission/bundle/manifest.json").write_text(json.dumps(manifest_docx, indent=2), encoding="utf-8")
+                self.assertEqual(submissionlayout.verify_display_placement(proj, "S23_package"), [])
+
+                # Also verify ONE unified PDF format works and passes verify_display_placement!
+                supp_pdf = proj / "08_submission/bundle/Supplemental_File_1_Supplementary_Figures.pdf"
+                self.assertEqual(
+                    build_supp_figures.main([
+                        "--project", str(proj),
+                        "--output", str(supp_pdf),
+                        "--format", "pdf",
+                        "--style-config", str(style_path),
+                    ]),
+                    0,
+                )
+                manifest_pdf = json.loads(json.dumps(manifest_docx))
+                manifest_pdf["items"][2]["file"] = "08_submission/bundle/Supplemental_File_1_Supplementary_Figures.pdf"
+                (proj / "08_submission/bundle/manifest.json").write_text(json.dumps(manifest_pdf, indent=2), encoding="utf-8")
+                self.assertEqual(submissionlayout.verify_display_placement(proj, "S23_package"), [])
+
+                # Negative guard 3A: splitting supplementary figures into 2 separate files MUST fail!
+                split_manifest = json.loads(json.dumps(manifest_docx))
+                split_manifest["items"][2] = {
+                    "role": "supplementary_figures",
+                    "file": "08_submission/bundle/Supplemental_File_1_Figure_S1.pdf",
+                    "upload": True,
+                }
+                split_manifest["items"].append({
+                    "role": "supplementary_figures",
+                    "file": "08_submission/bundle/Supplemental_File_2_Figure_S2.pdf",
+                    "upload": True,
+                })
+                self.assertTrue(
+                    any("ONE .docx or .pdf file" in e for e in submissionlayout.verify_supplementary_figures_package(proj, split_manifest))
+                )
+
+                # Negative guard 3B: supplementary figures DOCX missing Figure S2 legend MUST fail!
+                incomplete_docx = proj / "08_submission/bundle/Supplemental_File_1_Incomplete_Supp_Figures.docx"
+                inc_doc = Document(supp_docx)
+                for p in inc_doc.paragraphs:
+                    if "Figure S2" in p.text:
+                        p.text = ""
+                inc_doc.save(incomplete_docx)
+                inc_manifest = json.loads(json.dumps(manifest_docx))
+                inc_manifest["items"][2]["file"] = "08_submission/bundle/Supplemental_File_1_Incomplete_Supp_Figures.docx"
+                self.assertTrue(
+                    any("Figure S2" in e for e in submissionlayout.verify_supplementary_figures_package(proj, inc_manifest))
+                )
+                incomplete_docx.unlink()
+                supp_pdf.unlink()
+
+                # Restore clean DOCX manifest and verify Requirement 1: Journal-named folder in 08_submission/<Journal Name>/
+                (proj / "08_submission/bundle/manifest.json").write_text(json.dumps(manifest_docx, indent=2), encoding="utf-8")
+                (proj / "08_submission/guidelines_extract.md").write_text("Official guide.\n", encoding="utf-8")
+                (proj / "08_submission/submission_qc.md").write_text("# Rendered files inspected\nOK\n", encoding="utf-8")
+
+                packagecontent.write_baseline(proj, replace=True)
+                journal_folder = proj / "08_submission/Journal of Translational Clinical Medicine"
+                self.assertTrue(journal_folder.is_dir())
+                expected_names = {
+                    "manuscript.docx",
+                    "Figure_1.png",
+                    "Supplemental_File_1_Supplementary_Figures.docx",
+                }
+                actual_names = {p.name for p in journal_folder.iterdir() if p.is_file()}
+                self.assertEqual(actual_names, expected_names)
+                self.assertNotIn("manifest.json", actual_names)
+                self.assertEqual(packagefreeze.verify_journal_package_dir(proj), [])
+
+                # Freeze at S24 also records and verifies journal_package_dir, and switching journals keeps prior journal folder intact
+                packagefreeze.write_freeze(proj)
+                ok_frz, frz_probs, _ = packagefreeze.verify_freeze(proj)
+                self.assertTrue(ok_frz, msg=frz_probs)
+                frz_doc = json.loads((proj / packagefreeze.FREEZE_REL).read_text(encoding="utf-8"))
+                self.assertEqual(frz_doc["journal_package_dir"], "08_submission/Journal of Translational Clinical Medicine")
+
+                # Switch target journal -> second journal folder coexists cleanly alongside the first!
+                (proj / "08_submission/target_journal.json").write_text(
+                    json.dumps({"journal": "European Heart Journal: Acute Care", "issn": "8765-4321", "blinded_main_manuscript": True}),
+                    encoding="utf-8",
+                )
+                second_dir = packagefreeze.sync_journal_package_dir(proj)
+                self.assertIsNotNone(second_dir)
+                self.assertEqual(second_dir.name, "European Heart Journal - Acute Care")
+                self.assertTrue(journal_folder.is_dir())
+                self.assertTrue(second_dir.is_dir())
+            finally:
+                if old_env is None:
+                    os.environ.pop("MEDPAPER_PROJECT", None)
+                else:
+                    os.environ["MEDPAPER_PROJECT"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -140,6 +140,11 @@ def write_baseline(project: Path, *, replace: bool = False) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     from .readiness import atomic_json
     atomic_json(output, payload)
+    from .packagefreeze import sync_journal_package_dir
+    try:
+        sync_journal_package_dir(project)
+    except (OSError, ValueError):
+        pass
     return output
 
 

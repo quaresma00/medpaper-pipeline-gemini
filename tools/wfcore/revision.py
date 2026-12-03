@@ -35,6 +35,8 @@ def snapshot(project: Path) -> dict[str, str]:
     This detects accidental scope drift, not malicious same-privilege timestamp forgery.
     Acquisition/reference integrity gates still independently validate their real receipts.
     """
+    from .packagefreeze import registered_journal_package_dirs
+    package_mirror_prefixes = tuple(sorted(registered_journal_package_dirs(project)))
     result = {}
     for path in sorted(project.rglob("*")):
         if not path.is_file():
@@ -42,6 +44,7 @@ def snapshot(project: Path) -> dict[str, str]:
         rel = path.relative_to(project).as_posix()
         tracked_acceptance = rel.startswith((".wf/executor_acceptance_", ".wf/benchmark_")) and rel.endswith(".json")
         if ((rel.startswith(".wf/") and not tracked_acceptance) or rel.startswith(("temp/", "08_submission/releases/", "07_manuscript/review_packages/"))
+                or (package_mirror_prefixes and rel.startswith(package_mirror_prefixes))
                 or "__pycache__" in path.parts or path.name == ".gitkeep"):
             continue
         if rel.startswith("02_data/raw/") or "/cache/" in rel or "/fulltext/" in rel:

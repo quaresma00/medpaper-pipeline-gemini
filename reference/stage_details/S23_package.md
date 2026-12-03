@@ -53,14 +53,16 @@ uv run python tools/manuscript/build_docx.py build --kind cover_letter --input p
    literal down-arrow character. Use blank lines for paragraph boundaries in Markdown and
    natural wrapping within paragraphs; never pad layout with manual line breaks.
 5. Confirm manuscript order: Abstract then Keywords; explicit References heading before
-   the bibliography; concise Figure legends as the final section. There must be exactly one
-   `Figure legends` section title, exactly one heading per figure, and the legend body must
-   not repeat `Figure N` immediately after its heading. Build separate figure
-   legend Word files only when the journal explicitly asks, but the legends always remain
-   in the manuscript.
+   the bibliography; concise Figure legends starting on a new page as the final section (main-figure
+   legends ONLY — never include `Figure S*` / supplementary figure legends in the main manuscript).
+   There must be exactly one `Figure legends` section title, exactly one heading per main figure,
+   and the legend body must not repeat `Figure N` immediately after its heading. Build separate
+   figure legend Word files only when the journal explicitly asks, but the main legends always
+   remain in the manuscript.
 6. Follow medical-journal display placement & supplemental naming defaults unless an official guideline quote explicitly mandates otherwise:
-   - Upload main figures as separate files (`manuscript.docx` contains NO embedded images, only `# Figure legends` at the end); place main tables on separate pages after `# References` in `manuscript.docx`.
-   - Name every supplemental upload `Supplemental_File_<N>_<Specific_Description>.<ext>` (e.g. `Supplemental_File_1_Supplementary_Methods.docx`, `Supplemental_File_2_Supplementary_Tables.xlsx`), numbered sequentially 1..K without gaps; never use terse names such as `ESM1`.
+   - Upload main figures as separate files (`manuscript.docx` contains NO embedded images, only main `# Figure legends` on a fresh page after `# References`); place main tables on separate pages after `# References` in `manuscript.docx`.
+   - Compile ALL planned supplementary figures together with their complete `Figure S*` legends into ONE unified `.docx` or `.pdf` file using `uv run python tools/figures/build_supp_figures.py --output project/08_submission/bundle/Supplemental_File_<N>_Supplementary_Figures.docx` (or `.pdf`).
+   - Name every supplemental upload `Supplemental_File_<N>_<Specific_Description>.<ext>` (e.g. `Supplemental_File_1_Supplementary_Methods.docx`, `Supplemental_File_2_Supplementary_Tables.xlsx`, `Supplemental_File_3_Supplementary_Figures.docx`), numbered sequentially 1..K without gaps; never use terse names such as `ESM1`. Latest upload files are automatically mirrored into `08_submission/<Journal Name>/`.
    Never omit the supplementary file. Supplementary Methods must contain prose only and no
    Markdown horizontal rules. Put every supplementary table in the separate three-line
    workbook under `04_tables/supplementary/` and deliver it in the selected journal's required

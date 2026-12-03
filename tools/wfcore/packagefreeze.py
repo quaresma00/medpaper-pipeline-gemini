@@ -13,6 +13,22 @@ from pathlib import Path, PurePosixPath
 FREEZE_REL = "08_submission/package_review_freeze.json"
 MANIFEST_REL = "08_submission/bundle/manifest.json"
 EVIDENCE_REL = "08_submission/evidence/evidence_manifest.json"
+PACKAGE_DIRS_LEDGER = ".wf/journal_package_dirs.json"
+RESERVED_SUBMISSION_SUBDIRS = frozenset({
+    "bundle",
+    "integration",
+    "releases",
+    "cache",
+    "evidence",
+    "final_copy",
+    "journal_archives",
+    "previews",
+})
+WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
 REQUIRED_EVIDENCE = (
     "08_submission/target_journal.json",
     "08_submission/guidelines_extract.md",
@@ -126,9 +142,10 @@ def build_freeze(project: Path) -> dict:
     }
 
 
-def _journal_slug(project: Path) -> str:
+def _raw_journal_name(project: Path) -> str:
     target_path = project / "08_submission/target_journal.json"
     ctx_path = project / "08_submission/journal_context.json"
+    man_path = project / MANIFEST_REL
     name = ""
     if target_path.is_file():
         try:
@@ -152,8 +169,154 @@ def _journal_slug(project: Path) -> str:
             name = str(cident.get("journal") or cdata.get("journal") or "").strip()
         except (OSError, ValueError, TypeError):
             name = ""
+    if not name and man_path.is_file():
+        try:
+            mdata = json.loads(man_path.read_text(encoding="utf-8"))
+            name = str(mdata.get("journal") or "").strip()
+        except (OSError, ValueError, TypeError):
+            name = ""
+    return name
+
+
+def _journal_slug(project: Path) -> str:
+    name = _raw_journal_name(project)
     slug = re.sub(r"[^A-Za-z0-9]+", "_", name or "Target_Journal").strip("_")[:48]
     return slug or "Target_Journal"
+
+
+def journal_package_dir_name(project: Path) -> str | None:
+    """Return a filesystem-safe, human-readable folder name matching the chosen journal name."""
+    raw = _raw_journal_name(project)
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s*:\s*", " - ", raw)
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")[:80].strip(" .")
+    if not cleaned:
+        return None
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES or cleaned.casefold() in RESERVED_SUBMISSION_SUBDIRS:
+        cleaned = f"{cleaned} Package"
+    return cleaned
+
+
+def resolve_journal_package_dir(project: Path) -> Path | None:
+    project = project.resolve()
+    folder_name = journal_package_dir_name(project)
+    if not folder_name:
+        return None
+    _, resolved = _safe_path(project, f"08_submission/{folder_name}")
+    return resolved
+
+
+def registered_journal_package_dirs(project: Path) -> set[str]:
+    """Return project-relative prefixes (with trailing '/') of managed journal package mirror folders."""
+    project = project.resolve()
+    prefixes: set[str] = set()
+    ledger = project / PACKAGE_DIRS_LEDGER
+    if ledger.is_file():
+        try:
+            rows = json.loads(ledger.read_text(encoding="utf-8"))
+            if isinstance(rows, list):
+                for item in rows:
+                    if isinstance(item, str) and item.startswith("08_submission/"):
+                        prefixes.add(item.rstrip("/") + "/")
+        except (OSError, ValueError):
+            pass
+    current_dir = resolve_journal_package_dir(project)
+    if current_dir is not None:
+        prefixes.add(current_dir.relative_to(project).as_posix().rstrip("/") + "/")
+    return prefixes
+
+
+def sync_journal_package_dir(project: Path) -> Path | None:
+    """Mirror the latest uploadable submission files into 08_submission/<Journal Name>/."""
+    project = project.resolve()
+    pkg_dir = resolve_journal_package_dir(project)
+    if pkg_dir is None:
+        return None
+    files = expected_files(project, require_exists=True)
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    wanted: set[str] = set()
+    for rel, src in files.items():
+        sub_rel = PurePosixPath(rel).relative_to("08_submission/bundle").as_posix()
+        wanted.add(sub_rel)
+        dest = pkg_dir / Path(sub_rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            try:
+                dest.chmod(dest.stat().st_mode | stat.S_IWUSR | stat.S_IRUSR)
+            except OSError:
+                pass
+        shutil.copy2(src, dest)
+        try:
+            dest.chmod(dest.stat().st_mode | stat.S_IWUSR | stat.S_IRUSR)
+        except OSError:
+            pass
+    # Remove any stale files or empty subdirectories from previous package builds of this journal
+    for existing in sorted(pkg_dir.rglob("*"), reverse=True):
+        if existing.is_file():
+            ex_rel = existing.relative_to(pkg_dir).as_posix()
+            if ex_rel not in wanted:
+                try:
+                    existing.chmod(existing.stat().st_mode | stat.S_IWUSR)
+                except OSError:
+                    pass
+                existing.unlink()
+        elif existing.is_dir():
+            try:
+                next(existing.iterdir())
+            except StopIteration:
+                existing.rmdir()
+    rel_dir = pkg_dir.relative_to(project).as_posix()
+    ledger = project / PACKAGE_DIRS_LEDGER
+    recorded: set[str] = set()
+    if ledger.is_file():
+        try:
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                recorded.update(x for x in data if isinstance(x, str))
+        except (OSError, ValueError):
+            pass
+    if rel_dir not in recorded:
+        recorded.add(rel_dir)
+        from .readiness import atomic_json
+        atomic_json(ledger, sorted(recorded))
+    return pkg_dir
+
+
+def verify_journal_package_dir(project: Path, expected_dir_rel: str | None = None) -> list[str]:
+    """Verify 08_submission/<Journal Name>/ holds the exact latest upload files."""
+    project = project.resolve()
+    if expected_dir_rel:
+        _, pkg_dir = _safe_path(project, expected_dir_rel)
+    else:
+        pkg_dir = resolve_journal_package_dir(project)
+    if pkg_dir is None:
+        return []
+    rel_label = pkg_dir.relative_to(project).as_posix()
+    if not pkg_dir.is_dir():
+        return [f"journal package folder missing: {rel_label}"]
+    try:
+        files = expected_files(project, require_exists=True)
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+    problems: list[str] = []
+    wanted: dict[str, Path] = {}
+    for rel, src in files.items():
+        sub_rel = PurePosixPath(rel).relative_to("08_submission/bundle").as_posix()
+        wanted[sub_rel] = src
+        dest = pkg_dir / Path(sub_rel)
+        if not dest.is_file():
+            problems.append(f"{rel_label}: missing latest upload file {sub_rel}")
+        elif _sha256(dest) != _sha256(src):
+            from .determinism import content_sha256
+            if content_sha256(dest) != content_sha256(src):
+                problems.append(f"{rel_label}/{sub_rel}: out of sync with latest submission build")
+    observed = {p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*") if p.is_file() and not p.name.startswith("~$")}
+    extras = sorted(observed - set(wanted))
+    if extras:
+        problems.append(f"{rel_label}: unexpected stale/non-upload file(s): {', '.join(extras[:5])}")
+    return problems
 
 
 def _resolve_release_dir(project: Path, freeze_id: str) -> Path:
@@ -199,6 +362,9 @@ def write_freeze(project: Path, output: Path | None = None) -> Path:
             shutil.copy2(source, destination)
         destination.chmod(destination.stat().st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
     payload["release_dir"] = release.relative_to(project).as_posix()
+    pkg_dir = sync_journal_package_dir(project)
+    if pkg_dir is not None:
+        payload["journal_package_dir"] = pkg_dir.relative_to(project).as_posix()
     release_manifest = release / "upload_manifest.json"
     if not release_manifest.exists():
         release_manifest.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -295,4 +461,6 @@ def verify_freeze(project: Path, freeze: Path | None = None) -> tuple[bool, list
                 problems.append("release upload manifest is writable")
         except (OSError, ValueError) as exc:
             problems.append(f"release upload manifest invalid: {exc}")
+    if payload.get("journal_package_dir"):
+        problems.extend(verify_journal_package_dir(project, str(payload["journal_package_dir"])))
     return not problems, problems, len(recorded)

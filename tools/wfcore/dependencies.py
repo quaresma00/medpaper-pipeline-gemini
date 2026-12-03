@@ -146,6 +146,7 @@ def closure(project: Path, changed: list[str], *, change_type: str = "scientific
     link("08_submission/integration/supplementary_methods.md", "08_submission/integration/claim_bindings.json")
     link("05_figures/legends.md", "07_manuscript/full_manuscript.md")
     link("05_figures/legends.md", "08_submission/integration/figure_legends.md")
+    link("05_figures/legends.md", "08_submission/integration/supplementary_figure_legends.md")
     link("04_tables/table_captions.md", "08_submission/integration/table_captions.md")
     link("07_manuscript/statements.md", "08_submission/integration/statements.md")
     for name in ("full_manuscript.md", "supplementary_methods.md"):
@@ -169,6 +170,8 @@ def closure(project: Path, changed: list[str], *, change_type: str = "scientific
         "supplementary": ["08_submission/integration/supplementary_methods.md", "06_refs/refs.bib"],
         "statements": ["08_submission/integration/statements.md"],
         "figure_legends": ["08_submission/integration/figure_legends.md"],
+        "supplementary_figures": ["08_submission/integration/supplementary_figure_legends.md", "05_figures/legends.md"],
+        "supp_figures": ["08_submission/integration/supplementary_figure_legends.md", "05_figures/legends.md"],
     }
     for item in read("08_submission/bundle/manifest.json").get("items", []):
         sources = item.get("source_files", role_sources.get(item.get("role"), []))

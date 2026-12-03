@@ -688,6 +688,11 @@ def bundle_complete(ctx: Ctx) -> Result:
     if requirements and version_tuple(pin_ver) >= (1, 28, 0):
         from ..submissionlayout import supplemental_filename_problems
         problems.extend(supplemental_filename_problems(ctx.project, man))
+    if not problems:
+        from ..packagefreeze import resolve_journal_package_dir, verify_journal_package_dir
+        pkg_dir = resolve_journal_package_dir(ctx.project)
+        if pkg_dir is not None and pkg_dir.exists():
+            problems.extend(verify_journal_package_dir(ctx.project))
     if problems:
         return Result(False, "bundle_complete", "; ".join(problems[:8]))
     return Result(True, "bundle_complete", f"{len(items)} bundle item(s), each present and traced to a guideline rule")

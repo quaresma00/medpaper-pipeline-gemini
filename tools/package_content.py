@@ -23,12 +23,23 @@ def _current_stage(project: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="bind submission DOCX visible text to the legitimate S23 build")
-    parser.add_argument("command", choices=["capture", "verify"])
+    parser.add_argument("command", choices=["capture", "verify", "sync"])
     parser.add_argument("--project", type=Path, default=Path("project"))
     parser.add_argument("--replace", action="store_true",
                         help="replace a prior baseline after a legitimate S23 rebuild")
     args = parser.parse_args()
     project = args.project.resolve()
+    if args.command == "sync":
+        from wfcore.packagefreeze import sync_journal_package_dir
+        try:
+            pkg_dir = sync_journal_package_dir(project)
+            if pkg_dir is None:
+                raise ValueError("08_submission/target_journal.json has no journal name configured")
+        except (OSError, ValueError) as exc:
+            print(f"package content sync: {exc}", file=sys.stderr)
+            return 2
+        print(f"synced latest submission package -> {pkg_dir}")
+        return 0
     if args.command == "capture":
         stage = _current_stage(project)
         try:

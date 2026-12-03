@@ -119,6 +119,14 @@ def initialise(project: Path, *, replace: bool = False) -> tuple[Path, dict, boo
     manifest_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     from .claims import copy_for_journal
     copy_for_journal(project)
+    legends_src = project / "05_figures/legends.md"
+    supp_legends_dst = project / "08_submission/integration/supplementary_figure_legends.md"
+    if legends_src.is_file() and not supp_legends_dst.exists():
+        from .figurelegends import filter_figure_legends_markdown, parse_legend_blocks
+        raw_leg = legends_src.read_text(encoding="utf-8", errors="replace")
+        if any(e["is_supp"] for e in parse_legend_blocks(raw_leg)):
+            supp_md = filter_figure_legends_markdown(raw_leg, scope="supp", heading="Supplementary figure legends")
+            supp_legends_dst.write_text(supp_md + "\n", encoding="utf-8")
     return manifest_path, payload, True
 
 

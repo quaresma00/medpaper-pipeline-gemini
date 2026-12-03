@@ -75,7 +75,12 @@ def assemble(project: Path) -> str:
     if statements_path.is_file():
         statements = read_required(project, "07_manuscript/statements.md")
         sections.append(normalize_h1(statements, "Declarations and Statements"))
-    legends = normalize_h1(read_required(project, "05_figures/legends.md"), "Figure legends")
+    from wfcore.figurelegends import filter_figure_legends_markdown
+    legends = filter_figure_legends_markdown(
+        read_required(project, "05_figures/legends.md"),
+        scope="main",
+        heading="Figure legends",
+    )
     parts = [f"# {title}", abstract, keywords, *sections,
              "# References\n\n::: {#refs}\n:::", legends]
     return "\n\n".join(p.strip() for p in parts) + "\n"
