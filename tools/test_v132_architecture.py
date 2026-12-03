@@ -3414,6 +3414,277 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertEqual(csl_bad["status"], "FAIL")
             self.assertEqual(tpl_bad["status"], "FAIL")
 
+    def test_24_s24_admin_author_info_and_declarations_across_blinded_and_nonblinded(self) -> None:
+        """Universal Bug 15 verification: S24 author_info.json + administrative phones/postal/grants/negations in double-blind title_page, non-blinded manuscript, and cover_letter."""
+        from wfcore import authorblock, presentationdelta as delta, registry, revision
+        from wfcore.checks import Ctx, get as get_check, load_all
+        from wfcore.packagefreeze import _sha256
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in (
+                "00_input",
+                "01_protocol",
+                "03_analysis/results",
+                "06_refs",
+                "07_manuscript",
+                "08_submission/integration/prepolish",
+                "08_submission/bundle",
+                ".wf",
+            ):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            state = State(proj).create("medpaper", "1.32.0", "S24_package_human_review")
+            (proj / "03_analysis/results/summary.json").write_text(
+                json.dumps({"cohort_n": 500, "primary_or": 1.85, "p_val": 0.002}),
+                encoding="utf-8",
+            )
+            (proj / "06_refs/refs.bib").write_text(
+                "@article{smith2024,\n  author={Smith, A.},\n  year={2024}\n}\n",
+                encoding="utf-8",
+            )
+            (proj / "07_manuscript/title.md").write_text(
+                "# Longitudinal Cohort Outcome Study\n",
+                encoding="utf-8",
+            )
+            (proj / "07_manuscript/results.md").write_text(
+                "# Results\n\nRisk increased across 500 participants (OR 1.85, P = 0.002) [@smith2024].\n",
+                encoding="utf-8",
+            )
+            (proj / "07_manuscript/claim_bindings.json").write_text(
+                json.dumps({"claims": [], "tables": [], "figure_annotations": []}),
+                encoding="utf-8",
+            )
+
+            # --- Part A: Double-blind mode (author_info.json + title_page.md + prepolish/title_page.md + statements.md + cover_letter.md) ---
+            (proj / "08_submission/target_journal.json").write_text(
+                json.dumps({"journal": "Synthetic Blinded Journal", "issn": "1111-2222", "blinded_main_manuscript": True}),
+                encoding="utf-8",
+            )
+            (proj / "08_submission/submission_requirements.json").write_text(
+                json.dumps({"required_upload_roles": ["manuscript", "title_page", "cover_letter"]}),
+                encoding="utf-8",
+            )
+            init_authors = {
+                "authors": [{
+                    "name": "Alex Morgan",
+                    "affiliations": [1],
+                    "orcid": "0000-0001-2345-6789",
+                }],
+                "affiliations": [
+                    "Department of Medicine, General Hospital, Metropolis",
+                ],
+                "corresponding": {
+                    "name": "Alex Morgan",
+                    "email": "alex.morgan@example.org",
+                    "address": "Department of Medicine, General Hospital",
+                },
+            }
+            (proj / "00_input/author_info.json").write_text(json.dumps(init_authors, indent=2), encoding="utf-8")
+            tp_md = proj / "08_submission/integration/title_page.md"
+            tp_md.write_text(
+                authorblock.render_title_page_markdown(proj) + "\nWord count: 3,410 words\n\nNumber of references: 45\n",
+                encoding="utf-8",
+            )
+            pre_tp_md = proj / "08_submission/integration/prepolish/title_page.md"
+            pre_tp_md.write_text(tp_md.read_text(encoding="utf-8"), encoding="utf-8")
+            stmt_md = proj / "08_submission/integration/statements.md"
+            stmt_md.write_text("# Statements\n\nFunding statement pending.\n", encoding="utf-8")
+            cover_md = proj / "08_submission/cover_letter.md"
+            cover_md.write_text(
+                "# Dear Editor\n\nWe submit our cohort study of 500 participants (OR 1.85).\n\nSincerely,\nAlex Morgan\n",
+                encoding="utf-8",
+            )
+
+            base_a = revision.snapshot(proj)
+            pres_base_a = delta.snapshot(proj, base_a)
+            self.assertIn("08_submission/cover_letter.md", pres_base_a)
+            rev_a = {
+                "schema_version": 2,
+                "round_id": "R007",
+                "status": "active",
+                "review_stage": "S24_package_human_review",
+                "presentation_candidate": True,
+                "baseline": base_a,
+                "presentation_baseline": pres_base_a,
+            }
+
+            # Author supplies degrees, 2nd affiliation, postal address, international phone, and standard negations in funding/ethics/COI
+            updated_authors = {
+                "authors": [
+                    {
+                        "name": "Alex Morgan",
+                        "degrees": ["MD", "PhD"],
+                        "affiliations": [1, 2],
+                        "orcid": "0000-0001-2345-6789",
+                    },
+                    {
+                        "name": "Jordan Taylor",
+                        "degrees": "MSc",
+                        "affiliations": [2],
+                        "orcid": "0000-0002-9876-5432",
+                    },
+                ],
+                "affiliations": [
+                    "Department of Medicine, General Hospital, Metropolis 100875",
+                    "Institute of Clinical Epidemiology, University Medical Center, Metropolis 100876",
+                ],
+                "corresponding": {
+                    "name": "Alex Morgan",
+                    "email": "alex.morgan@example.org",
+                    "address": "No. 19 Academic Avenue, District B, Metropolis 100875",
+                    "phone": "+8615806030183",
+                },
+                "funding": "This research did not receive any specific grant from funding agencies in the public, commercial, or not-for-profit sectors.",
+                "ethics_approval": "Approved by the Institutional Review Board (IRB-2026-0412); secondary analysis required no additional written consent.",
+                "declarations_of_interest": "The authors declare no competing interests without external commercial sponsorship.",
+            }
+            (proj / "00_input/author_info.json").write_text(json.dumps(updated_authors, indent=2), encoding="utf-8")
+            authorblock.sync_title_page_markdown(proj)
+            pre_tp_md.write_text(tp_md.read_text(encoding="utf-8"), encoding="utf-8")
+            stmt_md.write_text(
+                "# Statements\n\n"
+                f"Funding: {updated_authors['funding']}\n\n"
+                f"Ethical approval: {updated_authors['ethics_approval']}\n\n"
+                f"Declarations of interest: {updated_authors['declarations_of_interest']}\n",
+                encoding="utf-8",
+            )
+            cover_md.write_text(
+                "# Dear Editor\n\n"
+                "We submit our cohort study of 500 participants (OR 1.85). "
+                "This manuscript has not been published previously and is not under consideration elsewhere. "
+                "The authors declare no conflicts of interest.\n\n"
+                "Corresponding author: Alex Morgan, MD, PhD; No. 19 Academic Avenue, District B, Metropolis 100875; Tel: +8615806030183.\n",
+                encoding="utf-8",
+            )
+
+            res_a = delta.classify(proj, rev_a)
+            self.assertEqual(res_a["class"], "needs_executor_meaning_review", msg=res_a)
+            self.assertIn("08_submission/cover_letter.md", res_a["needs_review"])
+
+            rev_a["meaning_review"] = {
+                "verdict": "UNCHANGED_SCIENCE",
+                "files": {r: _sha256(proj / r) for r in res_a["needs_review"]},
+                "baseline": {r: pres_base_a[r]["sha256"] for r in res_a["needs_review"]},
+                "population_comparison": "Cohort size (500 participants) and eligibility remain 100% identical to frozen S19 master.",
+                "endpoints_time_units": "Endpoint definitions, follow-up window, and units are completely untouched.",
+                "direction_negation_uncertainty": "Added only administrative funding/ethics/COI standard negations; OR 1.85 direction unchanged.",
+                "methods_claims": "No statistical model, covariate, or methodological claim was altered.",
+                "rendered_displays": "Updated administrative author degrees, postal address, telephone, and declarations only.",
+            }
+            self.assertEqual(delta.classify(proj, rev_a)["class"], "presentation")
+
+            # Negative guard A1: sneaking an ungrounded clinical statistic (9876) into title_page.md MUST be 'scientific'
+            good_tp = tp_md.read_text(encoding="utf-8")
+            tp_md.write_text(good_tp + "\nPost-hoc subgroup of 9876 patients showed benefit.\n", encoding="utf-8")
+            self.assertEqual(delta.classify(proj, rev_a)["class"], "scientific")
+            tp_md.write_text(good_tp, encoding="utf-8")
+
+            # --- Part B: Non-blinded (single-blind) mode: author block & Declarations live directly inside full_manuscript.md ---
+            from manuscript import sync_claims
+            (proj / "03_analysis/results/summary.json").write_text(
+                json.dumps({
+                    "primary_or": {
+                        "context": {
+                            "outcome": " Incident event",
+                            "population": "Adult cohort",
+                            "comparison": "Exposed vs unexposed",
+                            "model": "Logistic regression",
+                            "timepoint": "24 months",
+                            "unit": "Odds ratio",
+                            "denominator": "500 participants",
+                        },
+                        "values": {"cohort_n": 500, "or": 1.85, "p": 0.002},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(sync_claims.main(["--project", str(proj), "--bootstrap-facts"]), 0)
+            (proj / "08_submission/integration/claim_bindings.json").write_text(
+                json.dumps({"schema_version": 1, "claims": [], "tables": [], "figure_annotations": []}),
+                encoding="utf-8",
+            )
+            (proj / "08_submission/target_journal.json").write_text(
+                json.dumps({"journal": "Synthetic Non-Blinded Journal", "issn": "3333-4444", "blinded_main_manuscript": False}),
+                encoding="utf-8",
+            )
+            full_ms = proj / "08_submission/integration/full_manuscript.md"
+            full_ms.write_text(
+                "# Longitudinal Cohort Outcome Study\n\n"
+                "Alex Morgan [1]*\n\n"
+                "1 Department of Medicine, General Hospital\n\n"
+                "Corresponding author: Alex Morgan (Email: alex.morgan@example.org)\n\n"
+                "# Abstract\n\nQualitative cohort overview.\n\n"
+                "# Results\n\nRisk increased qualitatively across the adult cohort [@smith2024].\n\n"
+                "# Declarations and Statements\n\nCompeting interests: None declared.\n",
+                encoding="utf-8",
+            )
+            base_b = revision.snapshot(proj)
+            pres_base_b = delta.snapshot(proj, base_b)
+            rev_b = {
+                "schema_version": 2,
+                "round_id": "R008",
+                "status": "active",
+                "review_stage": "S24_package_human_review",
+                "presentation_candidate": True,
+                "baseline": base_b,
+                "presentation_baseline": pres_base_b,
+            }
+
+            updated_authors["funding"] = "Supported by National Science Foundation Grant No. 82370001; sponsors had no role in study design."
+            updated_authors["corresponding"]["phone"] = "+16175550199"
+            (proj / "00_input/author_info.json").write_text(json.dumps(updated_authors, indent=2), encoding="utf-8")
+            rendered_front = "\n\n".join(authorblock.render_author_lines(proj))
+            full_ms.write_text(
+                f"# Longitudinal Cohort Outcome Study\n\n{rendered_front}\n\n"
+                "# Abstract\n\nQualitative cohort overview.\n\n"
+                "# Results\n\nRisk increased qualitatively across the adult cohort [@smith2024].\n\n"
+                "# Declarations and Statements\n\n"
+                f"Funding: {updated_authors['funding']}\n\n"
+                f"Ethical approval: {updated_authors['ethics_approval']}\n\n"
+                f"Competing interests: {updated_authors['declarations_of_interest']}\n",
+                encoding="utf-8",
+            )
+
+            # S22 numbers_have_provenance on non-blinded full_manuscript.md must pass cleanly (admin phone/postal/affiliation/grant scrubbed in admin zones)
+            num_ctx = Ctx(pipe, state, proj, pipe.stage("S22_polish"), {"path": "08_submission/integration/full_manuscript.md"})
+            num_res = get_check("numbers_have_provenance")(num_ctx)
+            self.assertTrue(num_res.ok, msg=num_res.detail)
+
+            res_b = delta.classify(proj, rev_b)
+            self.assertEqual(res_b["class"], "needs_executor_meaning_review", msg=res_b)
+            rev_b["meaning_review"] = {
+                "verdict": "UNCHANGED_SCIENCE",
+                "files": {r: _sha256(proj / r) for r in res_b["needs_review"]},
+                "baseline": {r: pres_base_b[r]["sha256"] for r in res_b["needs_review"]},
+                "population_comparison": "Same 500-participant cohort and baseline structure as frozen S19 master.",
+                "endpoints_time_units": "Primary outcome OR 1.85 (P = 0.002) and timepoints unchanged.",
+                "direction_negation_uncertainty": "Added administrative sponsor/COI disclaimers in Declarations section only.",
+                "methods_claims": "Methods and analytical claims are untouched.",
+                "rendered_displays": "Updated page-1 author block (degrees, postal code, phone) and Declarations only.",
+            }
+            self.assertEqual(delta.classify(proj, rev_b)["class"], "presentation")
+
+            # Negative guard B1: Grant number 82370001 leaked into # Results MUST NOT be waived by admin_scrub!
+            good_full = full_ms.read_text(encoding="utf-8")
+            full_ms.write_text(
+                good_full.replace("# Results\n\n", "# Results\n\nSample of 82370001 records was analyzed. "),
+                encoding="utf-8",
+            )
+            self.assertFalse(get_check("numbers_have_provenance")(num_ctx).ok)
+            self.assertEqual(delta.classify(proj, rev_b)["class"], "scientific")
+            full_ms.write_text(good_full, encoding="utf-8")
+
+            # Negative guard B2: touching frozen S19 07_manuscript/results.md negation MUST be hard-blocked as 'scientific'
+            (proj / "07_manuscript/results.md").write_text(
+                "# Results\n\nRisk did not increase across 500 participants (OR 1.85, P = 0.002) [@smith2024].\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(delta.classify(proj, rev_b)["class"], "scientific")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

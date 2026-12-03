@@ -13,6 +13,13 @@ FROZEN_SCIENTIFIC_PREFIXES = (
     "01_protocol/", "02_data/", "03_analysis/", "04_tables/",
     "05_figures/", "06_refs/", "07_manuscript/",
 )
+ADMINISTRATIVE_INPUTS = ("00_input/author_info.json",)
+EXCLUDED_TOP_SUBMISSION_DOCS = frozenset({
+    "guidelines_extract.md",
+    "submission_qc.md",
+    "package_human_review.md",
+    "independent_submission_audit.md",
+})
 EMAIL_TOKEN_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 ABBR_BLOCK_RE = re.compile(r"(?ms)^\s{0,3}#{1,6}\s+Abbreviations\b.*?(?=^\s{0,3}#{1,6}\s+\S|\Z)")
 INLINE_IMG_RE = re.compile(r"!\[[^\n]*\]\([^\n)]+\)(?:\{[^\n}]*\})?")
@@ -71,7 +78,15 @@ def snapshot(project: Path, files: dict) -> dict:
     output = {}
     for rel, digest in files.items():
         path = project / rel
-        if rel.startswith(("04_tables/", "05_figures/", "07_manuscript/", "08_submission/integration/", "08_submission/bundle/")) and path.is_file():
+        if not path.is_file():
+            continue
+        is_tracked_top_submission = (
+            rel.startswith("08_submission/")
+            and not rel.startswith(("08_submission/integration/", "08_submission/bundle/", "08_submission/releases/", "08_submission/journal_archives/", "08_submission/cache/", "08_submission/evidence/"))
+            and path.suffix.lower() in {".md", ".txt", ".xlsx", ".docx"}
+            and path.name not in EXCLUDED_TOP_SUBMISSION_DOCS
+        )
+        if rel.startswith(("04_tables/", "05_figures/", "07_manuscript/", "08_submission/integration/", "08_submission/bundle/")) or is_tracked_top_submission:
             row = {"sha256": digest}
             if path.suffix.lower() in {".md", ".txt", ".xlsx", ".docx"}:
                 row["text"] = text(path)
@@ -126,7 +141,8 @@ def classify(project: Path, revision: dict) -> dict:
         if not renewable(rel) and baseline.get(rel) != current.get(rel)
     )
     derived_submission_only = bool(changed) and all(
-        rel.startswith("08_submission/") and not rel.startswith(FROZEN_SCIENTIFIC_PREFIXES)
+        (rel.startswith("08_submission/") or rel in ADMINISTRATIVE_INPUTS)
+        and not rel.startswith(FROZEN_SCIENTIFIC_PREFIXES)
         for rel in changed
     )
     reasons, uncertain = [], []
@@ -155,9 +171,11 @@ def classify(project: Path, revision: dict) -> dict:
                 uncertain.append(rel); continue
             reasons.append(f"{rel}: cell identities, values, units or number formats changed"); continue
         from .checks.numbers import NUM_RE, _scrub
+        from .journalspec import admin_scrub
         from collections import Counter
         def _clean_for_delta(value: str) -> str:
             cleaned = INLINE_IMG_RE.sub(" ", ABBR_BLOCK_RE.sub(" ", EMAIL_TOKEN_RE.sub(" ", value)))
+            cleaned = admin_scrub(cleaned, project, rel)
             return _scrub(cleaned, table_non_result=True)
         nums = lambda value: NUM_RE.findall(_clean_for_delta(value))
         cites = lambda value: re.findall(r"@[\w:./-]+", EMAIL_TOKEN_RE.sub(" ", value))
@@ -178,8 +196,9 @@ def classify(project: Path, revision: dict) -> dict:
     review = revision.get("meaning_review", {})
     if uncertain and not reasons:
         hashes = {rel: _sha256(project / rel) for rel in uncertain}
+        expected_base = {rel: (before[rel]["sha256"] if rel in before else baseline.get(rel, "NEW")) for rel in uncertain}
         sections = ("population_comparison", "endpoints_time_units", "direction_negation_uncertainty", "methods_claims", "rendered_displays")
-        if (review.get("files") == hashes and review.get("baseline") == {rel: before[rel]["sha256"] for rel in uncertain}
+        if (review.get("files") == hashes and review.get("baseline") == expected_base
                 and review.get("verdict") == "UNCHANGED_SCIENCE"
                 and all(len(str(review.get(key, "")).strip()) >= 40 for key in sections)):
             uncertain = []

@@ -167,23 +167,112 @@ def label_text(text: str, project: Path, *, format_numbers=True) -> str:
     return number_text(text,target.get("number_format") or profile(project,journal).get("number_format", {})) if format_numbers else text
 
 
+_ADMIN_INFO_KEY_RE = re.compile(
+    r"ethic|irb|approval|grant|funding|support|registration|phone|tel|fax|orcid|postal|zip|address|contact|institution|affiliation|department",
+    re.I,
+)
+_ADMIN_SUBTOKEN_KEY_RE = re.compile(
+    r"ethic|irb|approval|grant|funding|support|registration|phone|tel|fax|orcid|postal|zip",
+    re.I,
+)
+_ADMIN_SAFE_SUBTOKEN_RE = re.compile(
+    r"(?:\+\d[\d\s\-().]{5,}\d|\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b|\b[A-Za-z]{2,}[-/]?\d[\w\-/]{2,}\b|\b\d{5,}\b)"
+)
+_ADMIN_PURE_FILES = frozenset({
+    "title_page.md",
+    "statements.md",
+    "declarations.md",
+    "declaration_of_interests.md",
+    "coi_forms.md",
+})
+_ADMIN_SECTION_HEADING_RE = re.compile(
+    r"(?ms)^#{1,3}\s+(?:"
+    r"Declarations?(?:\s+and\s+Statements?|\s+of\s+Interest)?|"
+    r"Statements?(?:\s+and\s+Declarations?)?|"
+    r"Ethics?(?:\s+approval|\s+statement|\s+declarations?)?|"
+    r"Ethical\s+(?:approval|considerations|statement)|"
+    r"Funding(?:\s+statement|\s+sources?)?|"
+    r"Financial\s+(?:support|disclosure)|"
+    r"Competing\s+interests?|"
+    r"Conflicts?\s+of\s+interest|"
+    r"Disclosures?|"
+    r"Author\s+contributions?|"
+    r"Acknowledg(?:e)?ments?|"
+    r"Data\s+(?:availability|sharing)(?:\s+statement)?|"
+    r"(?:Trial\s+|Clinical\s+trial\s+|Study\s+)?Registration"
+    r")\s*#*\s*\n.*?(?=^#{1,3}\s+\S|\Z)",
+    re.I,
+)
+_FRONT_AUTHOR_BLOCK_RE = re.compile(
+    r"\A(\s*#\s+[^\n]+\n)(.*?)(?=^\s*#{1,2}\s+(?:Abstract|Summary|Introduction|Background|Methods?|Patients\s+and\s+Methods|Materials\s+and\s+Methods|Main\s+Text)\b)",
+    re.I | re.M | re.S,
+)
+
+
+def _blank_keep_newlines(value: str) -> str:
+    return re.sub(r"[^\n]", " ", value)
+
+
 def admin_scrub(text: str, project: Path, rel: str) -> str:
     path = project / "00_input/author_info.json"
-    if not path.is_file(): return text
-    identifiers = []
-    def collect(value, key=""):
-        if isinstance(value, dict):
-            for name, item in value.items(): collect(item, key + "." + name)
-        elif isinstance(value, list):
-            for item in value: collect(item, key)
-        elif isinstance(value, str) and re.search(r"ethic|irb|approval|grant|registration", key, re.I) and re.search(r"\d", value): identifiers.append(value)
-    collect(json.loads(path.read_text(encoding="utf-8")))
-    def clean(block):
-        for identifier in sorted(identifiers, key=len, reverse=True): block = block.replace(identifier, " ")
+    from .authorblock import _TITLE_PAGE_META_LINE_RE, render_author_lines, render_title_page_extra_lines
+
+    identifiers: set[str] = set()
+    if path.is_file():
+        def collect(value, key=""):
+            if isinstance(value, dict):
+                for name, item in value.items():
+                    collect(item, key + "." + str(name))
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item, key)
+            elif isinstance(value, str) and re.search(r"\d", value):
+                stripped = value.strip()
+                if _ADMIN_INFO_KEY_RE.search(key) and len(stripped) >= 3:
+                    identifiers.add(stripped)
+                if _ADMIN_SUBTOKEN_KEY_RE.search(key):
+                    for sub in _ADMIN_SAFE_SUBTOKEN_RE.findall(stripped):
+                        if len(sub.strip()) >= 5:
+                            identifiers.add(sub.strip())
+        try:
+            collect(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            pass
+        for renderer in (render_author_lines, render_title_page_extra_lines):
+            try:
+                for line in renderer(project):
+                    if line and re.search(r"\d", line):
+                        identifiers.add(line.strip())
+            except Exception:
+                pass
+
+    ordered = sorted(identifiers, key=len, reverse=True)
+
+    def clean(block: str, *, strip_meta_lines: bool = False) -> str:
+        if strip_meta_lines:
+            block = "\n".join(
+                _blank_keep_newlines(ln) if _TITLE_PAGE_META_LINE_RE.match(ln) else ln
+                for ln in block.split("\n")
+            )
+        for identifier in ordered:
+            if identifier in block:
+                block = block.replace(identifier, _blank_keep_newlines(identifier))
         return block
-    if Path(rel).name in {"title_page.md", "statements.md"}: return clean(text)
-    return re.sub(r"(?ms)^#{1,3}\s+(?:Declarations(?: and Statements)?|Ethics(?: approval| statement)?)\s*\n.*?(?=^#{1,3}\s|\Z)",
-                  lambda match: clean(match.group()), text)
+
+    fname = Path(rel).name.casefold()
+    if fname in _ADMIN_PURE_FILES:
+        return clean(text, strip_meta_lines=(fname == "title_page.md"))
+    if fname == "cover_letter.md":
+        return clean(text, strip_meta_lines=False)
+
+    def _clean_front(match: re.Match[str]) -> str:
+        title_line, front = match.group(1), match.group(2)
+        if re.search(r"(?m)^\s*#{1,3}\s+\S", front):
+            return match.group(0)
+        return title_line + clean(front, strip_meta_lines=True)
+
+    scrubbed = _FRONT_AUTHOR_BLOCK_RE.sub(_clean_front, text, count=1)
+    return _ADMIN_SECTION_HEADING_RE.sub(lambda match: clean(match.group(0)), scrubbed)
 
 
 def identities(project: Path) -> list[str]:
