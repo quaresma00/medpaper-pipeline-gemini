@@ -152,7 +152,7 @@
     "tools/test_structural_quality_116.py": "c55e34e5654d41e4ee5c27e6f0b554e5a95ba561d7e2501f88f1614fc62ee80b",
     "tools/test_table_proportions_126.py": "d3bc4db0221f84fecaccfd745d53f7f6c7f7868ceb9b5d624df55392f48bd957",
     "tools/test_v130_workflow.py": "8b1f92d8ceee3dd446b131e34d430f86cd8cc2c0947a2d7716f893eb1b7d8cf4",
-    "tools/test_v132_architecture.py": "69e51353c3ec0e81919b464adcca359c592f9969f2a9104da0af9519c37c780e",
+    "tools/test_v132_architecture.py": "fa5d06283c28c63ed6559a4bc20dce984c0e35b7c2a8b4cf7e82f3251f3225d9",
     "tools/test_workflow_128.py": "373931bdf02fed527600b4b3154bd78e45a0b6818d657a77b03e669990ee6d0d",
     "tools/text/polish.py": "7e207a622efcff0cdb2066d5d2e047c8e30e8f3b88c67111fd29ece626b7fa1e",
     "tools/wf.py": "a2aad1f61e3669578ce10e40fc9c45faf5552ad0a8287c46d43c0d5363ef79a9",
@@ -195,7 +195,7 @@
     "tools/wfcore/finalcopy.py": "f6128410c3ee67f9e6e5d4fcba4867c2974e24921768a60233678a2ec550e812",
     "tools/wfcore/gatecache.py": "915f5bb1868babee7044cfd58d334320c9f736ec3eb70b361b290c94849c31fd",
     "tools/wfcore/gates.py": "ffdd85eb10146b98046486fd26c79c2400d95627e02126523c3d563157c1ee91",
-    "tools/wfcore/guidelinerules.py": "6d95757ee995220e5ffc4d27d9f7e9c592a117ff161a208218a51549e7193cd4",
+    "tools/wfcore/guidelinerules.py": "ad99fc29ac9bc18aac9f4dc0f93c733f9160a74007952825aecaa8f10e54729c",
     "tools/wfcore/guides.py": "58c82cf8e85d75004a0a4189745317e5f723ec17cf2c699bb6d5f51d5695b460",
     "tools/wfcore/journalcontext.py": "a61153e7466c80a16478eae55d94c52837bd79b2c65a76b520082811b44c609f",
     "tools/wfcore/journalrules.py": "5f3a031bf69e54c041b58bce0879802434b8ef259d073913e69f0175ea06b625",
@@ -231,7 +231,7 @@
     "tools/wfcore/submission.py": "4231f7f9f5e0ec50710c398b66cd2b3888ac8ec1c03853c48034703d468d7f0e",
     "tools/wfcore/submissionlayout.py": "303d272a290d208aabd27afd3d6a22c36908766d88d5bcd84ff8bd4557e3f490",
     "tools/wfcore/submissionqc.py": "27d58271cf093c49da11f9ba49a0b4a8a5589c5d540b452c70d134595ecc0a30",
-    "tools/wfcore/wordtables.py": "6f5af699f55163e5cbcfdbd55b89f5ba60faa70670733e72beea952ec2e4d021",
+    "tools/wfcore/wordtables.py": "d3d1598ecf054172e1e72c1b5f908046a5309df87e64ce2509a4ebefae1e2004",
     "tools/wfcore/xlsxlite.py": "f7f1355e80e00e20ab30cabb90e9f1b94b41abdfd25783227591b9c97e7ac653"
   },
   "schema_version": 1

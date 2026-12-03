@@ -177,15 +177,21 @@ def measure(project, reviews):
                         with Image.open(path) as im:
                             if min(im.info.get("dpi",(0,0)))<check["min_dpi"]: defects.append(f"{rel}: actual raster DPI missing/too low")
             elif kind in {"csl","template"}:
-                from .buildproof import load as builds
+                from .buildproof import content_digest, inputs_current, load as builds
                 _,files=_uploads(project,row);receipts=builds(project)
                 expected=_safe_path(project,row["check"]["path"])[1].resolve()
                 for rel,path in files.items():
                     receipt=receipts.get(rel,{})
                     field="csl" if kind=="csl" else "reference_doc"
-                    used=Path(receipt.get("parameters",{}).get(field,""))
-                    if not used.is_absolute(): used=project/used
-                    if used.resolve()!=expected or receipt.get("sources",{}).get(str(expected))!=_sha256(expected) or receipt.get("sha256")!=_sha256(path):
+                    raw_used=str(receipt.get("parameters",{}).get(field,"")).strip()
+                    used=Path(raw_used) if raw_used else None
+                    if used is not None and not used.is_absolute(): used=project/used
+                    output_matches = (
+                        receipt.get("sha256") == _sha256(path)
+                        or (bool(receipt.get("content_sha256")) and receipt.get("content_sha256") == content_digest(path))
+                    )
+                    if (used is None or used.resolve()!=expected or receipt.get("sources",{}).get(str(expected))!=_sha256(expected)
+                            or not inputs_current(receipt) or not output_matches):
                         defects.append(f"{rel}: build does not prove use of the current selected {kind}")
             elif kind=="manual":
                 _,files=_uploads(project,row);review=reviews.get(row["id"],{})

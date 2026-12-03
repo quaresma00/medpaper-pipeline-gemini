@@ -3234,6 +3234,186 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             _write_docx_from_md(tp_md, tp_docx)
             self.assertEqual(authorblock.verify_author_placement(proj, "S23_package"), [])
 
+    def test_23_word_table_cantsplit_and_csl_receipt_content_digest(self) -> None:
+        """Universal Bug 14 verification: native <w:cantSplit/> on all Word three-line table rows + guidelinerules CSL/template content_digest parity after layout repair."""
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from manuscript.build_docx import normalize_docx
+        from tables.threeline import write_table
+        from test_source_aligned import DEFAULT_STYLE
+        from wfcore import buildproof, guidelinerules, guides, journalcontext as jc, wordtables
+        from wfcore.state import State
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in ("04_tables/main", "08_submission/bundle", "08_submission/cache/csl", ".wf"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            State(proj).create("medpaper", "1.32.0", "S20_journal")
+
+            # 1) Verify wordtables.append_tables emits <w:cantSplit/> on EVERY table row (header + body)
+            xlsx_p = proj / "04_tables/main/Table_1.xlsx"
+            write_table(
+                xlsx_p,
+                sheet="Table 1",
+                title="Table 1. Baseline clinical characteristics.",
+                header=["Characteristic", "Overall cohort (n = 420)"],
+                rows=[
+                    ["Age, mean (SD), years", "61.8 (9.4)"],
+                    ["Female sex, n (%)", "214 (51.0%)"],
+                    ["Hypertension, n (%)", "168 (40.0%)"],
+                ],
+                footnotes=["Abbreviations: SD, standard deviation."],
+            )
+            entries = [{
+                "id": "Table 1",
+                "file": "04_tables/main/Table_1.xlsx",
+                "sheet": "Table 1",
+                "orientation": "portrait",
+            }]
+            style = {**DEFAULT_STYLE, "page_numbers": False}
+            ms_docx = proj / "08_submission/bundle/manuscript.docx"
+            doc = Document()
+            doc.add_heading("Title", level=1)
+            doc.add_paragraph("Body paragraph citing [1].")
+            wordtables.append_tables(doc, proj, entries, style)
+            doc.save(ms_docx)
+            normalize_docx(ms_docx, style, "manuscript")
+
+            reloaded = Document(ms_docx)
+            self.assertEqual(len(reloaded.tables), 1)
+            tbl = reloaded.tables[0]
+            self.assertGreaterEqual(len(tbl.rows), 4)
+            for idx, row in enumerate(tbl.rows):
+                tr_pr = row._tr.find(qn("w:trPr"))
+                self.assertIsNotNone(tr_pr, msg=f"Row {idx} missing w:trPr")
+                self.assertIsNotNone(tr_pr.find(qn("w:cantSplit")), msg=f"Row {idx} missing <w:cantSplit/>")
+            # Header row also retains <w:tblHeader/>
+            self.assertIsNotNone(tbl.rows[0]._tr.find(qn("w:trPr")).find(qn("w:tblHeader")))
+
+            # 2) Verify guidelinerules CSL/template checks accept layout-repaired DOCX with identical content_digest, and reject text edits
+            guide_url = "https://example.org/instructions"
+            guide_text = (
+                "Synthetic Journal author instructions for Original research.\n"
+                "Format references in AMA style. Use the official Word template.\n"
+            )
+            saved_docx_bytes = ms_docx.read_bytes()
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_1"})):
+                jc.begin(proj, {
+                    "journal": "Test Medical Journal",
+                    "issn": "1234-5678",
+                    "article_type": "Original research",
+                    "submission_stage": "initial",
+                    "guidelines_url": guide_url,
+                })
+            for d in ("08_submission/bundle", "08_submission/cache/csl"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            ms_docx.write_bytes(saved_docx_bytes)
+            csl_file = proj / "08_submission/cache/csl/ama.csl"
+            csl_file.write_text("<style xmlns='http://purl.org/net/xbiblio/csl'/>\n", encoding="utf-8")
+            tpl_file = proj / "08_submission/cache/template.docx"
+            Document().save(tpl_file)
+            md_src = proj / "08_submission/integration_ms.md"
+            md_src.write_text("# Title\n\nBody paragraph citing [1].\n", encoding="utf-8")
+
+            with mock.patch("wfcore.guides.download", return_value=(guide_text.encode("utf-8"), guide_url, "text/plain")):
+                src_rec = guides.capture(proj, guide_url, mode="http")
+
+            ctx_doc = jc.current(proj)
+            ctx_doc.setdefault("assets", {})["csl:ama"] = {
+                "file": "08_submission/cache/csl/ama.csl",
+                "sha256": jc._sha256(csl_file),
+            }
+            ctx_doc["assets"]["template:official"] = {
+                "file": "08_submission/cache/template.docx",
+                "sha256": jc._sha256(tpl_file),
+            }
+            (proj / jc.CONTEXT).write_text(json.dumps(ctx_doc, indent=2), encoding="utf-8")
+
+            rows = []
+            for topic in sorted(guidelinerules.TOPICS):
+                row = {
+                    "id": topic,
+                    "topic": topic,
+                    "status": "unspecified",
+                    "source_id": src_rec["id"],
+                    "locator": "Instructions",
+                    "quote": "Synthetic Journal author instructions for Original research.",
+                    "reason": "Synthetic controlled test fixture.",
+                }
+                if topic == "references":
+                    row = {
+                        "id": "references.ama_csl",
+                        "topic": "references",
+                        "status": "required",
+                        "source_id": src_rec["id"],
+                        "locator": "References section",
+                        "quote": "Format references in AMA style.",
+                        "check": {"type": "csl", "path": "08_submission/cache/csl/ama.csl", "roles": ["manuscript"]},
+                    }
+                elif topic == "layout":
+                    row = {
+                        "id": "layout.template",
+                        "topic": "layout",
+                        "status": "required",
+                        "source_id": src_rec["id"],
+                        "locator": "Layout section",
+                        "quote": "Use the official Word template.",
+                        "check": {"type": "template", "path": "08_submission/cache/template.docx", "roles": ["manuscript"]},
+                    }
+                rows.append(row)
+
+            (proj / jc.REQUIREMENTS).write_text(
+                json.dumps({
+                    "article_type": "Original research",
+                    "required_upload_roles": ["manuscript"],
+                    "guide_rules": rows,
+                }, indent=2),
+                encoding="utf-8",
+            )
+            (proj / "08_submission/docx_style.json").write_text(json.dumps(style, indent=2), encoding="utf-8")
+            (proj / "08_submission/guidelines_extract.md").write_text(guide_text, encoding="utf-8")
+            jc.seal(proj)
+            (proj / "08_submission/bundle/manifest.json").write_text(
+                json.dumps({"items": [{"role": "manuscript", "file": "08_submission/bundle/manuscript.docx", "upload": True}]}),
+                encoding="utf-8",
+            )
+
+            # Record build receipt using the official CSL and template
+            orig_receipt = buildproof.record(
+                proj,
+                ms_docx,
+                [md_src, csl_file, tpl_file],
+                entrypoints=[md_src],
+                tool="tools/manuscript/build_docx.py",
+                parameters={"kind": "manuscript", "csl": str(csl_file), "reference_doc": str(tpl_file)},
+            )
+
+            # Mutate ONLY layout XML inside manuscript.docx (changing binary sha256 while preserving visible content_digest!)
+            doc_layout = Document(ms_docx)
+            p_pr = doc_layout.paragraphs[1]._p.get_or_add_pPr()
+            p_pr.append(OxmlElement("w:widowControl"))
+            doc_layout.save(ms_docx)
+
+            self.assertNotEqual(orig_receipt["sha256"], jc._sha256(ms_docx))
+            self.assertEqual(orig_receipt["content_sha256"], buildproof.content_digest(ms_docx))
+
+            measured_ok = guidelinerules.measure(proj, {})
+            csl_res = next(r for r in measured_ok if r["rule_id"] == "references.ama_csl")
+            tpl_res = next(r for r in measured_ok if r["rule_id"] == "layout.template")
+            self.assertEqual(csl_res["status"], "PASS", msg=csl_res)
+            self.assertEqual(tpl_res["status"], "PASS", msg=tpl_res)
+
+            # Negative guard: altering visible text in manuscript.docx without rebuilding MUST fail both!
+            doc_tamper = Document(ms_docx)
+            doc_tamper.add_paragraph("Unrebuilt post-hoc sentence.")
+            doc_tamper.save(ms_docx)
+            measured_bad = guidelinerules.measure(proj, {})
+            csl_bad = next(r for r in measured_bad if r["rule_id"] == "references.ama_csl")
+            tpl_bad = next(r for r in measured_bad if r["rule_id"] == "layout.template")
+            self.assertEqual(csl_bad["status"], "FAIL")
+            self.assertEqual(tpl_bad["status"], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

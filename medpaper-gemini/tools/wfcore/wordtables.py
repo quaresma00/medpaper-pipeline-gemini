@@ -190,9 +190,11 @@ def append_tables(doc, project: Path, entries: list[dict], style: dict, *, _mark
                     is_bold = (r <= end - start) or src_bold
                     for run in paragraph.runs:
                         run.bold = is_bold
-                if r <= end - start:
-                    repeat = OxmlElement("w:tblHeader")
-                    table.rows[r]._tr.get_or_add_trPr().append(repeat)
+                tr_pr = table.rows[r]._tr.get_or_add_trPr()
+                if tr_pr.find(qn("w:cantSplit")) is None:
+                    tr_pr.append(OxmlElement("w:cantSplit"))
+                if r <= end - start and tr_pr.find(qn("w:tblHeader")) is None:
+                    tr_pr.append(OxmlElement("w:tblHeader"))
             for merged in sheet.merged_cells.ranges:
                 if merged.max_row < start or merged.min_row > last:
                     continue
