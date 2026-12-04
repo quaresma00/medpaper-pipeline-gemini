@@ -451,8 +451,18 @@ def _ensure_manuscript_figure_legends_page_break(doc, project: Path | None = Non
             break
     if ref_idx is None or leg_idx is None:
         return
-    # Check if a page or section break already exists between ref_idx and leg_idx (or at start of leg_p)
-    for k in range(ref_idx, leg_idx):
+    # Locate the last visible content block (<w:tbl> or non-empty <w:p>) preceding Figure legends
+    prev_idx = ref_idx
+    for k in range(leg_idx - 1, ref_idx - 1, -1):
+        elem = children[k]
+        if elem.tag == qn("w:tbl"):
+            prev_idx = k
+            break
+        if elem.tag == qn("w:p") and "".join(t.text or "" for t in elem.iter(qn("w:t"))).strip():
+            prev_idx = k
+            break
+    # Check if a page or section break already exists between prev_idx and leg_idx (or at start of leg_p)
+    for k in range(prev_idx, leg_idx):
         elem = children[k]
         if elem.tag != qn("w:p"):
             continue
@@ -740,7 +750,9 @@ def audit_docx(path: Path, style: dict, kind: str = "",
                     ps=paragraph.find("w:pPr/w:pStyle",NS)
                     sid=ps.get(f"{{{W}}}val","") if ps is not None else ""
                     if sid in {"SectionHeading","Heading1"} and paragraph_text.casefold()=="references":active=True;continue
-                    if active and sid in {"SectionHeading","Heading1"}:break
+                    if active and (sid in {"SectionHeading","Heading1"} or any(
+                        b.get(f"{{{W}}}name","").startswith("medpaper_tblnote_") for b in paragraph.findall("w:bookmarkStart",NS)
+                    )):break
                     if not active:continue
                     numpr=paragraph.find("w:pPr/w:numPr",NS)
                     if numpr is None:

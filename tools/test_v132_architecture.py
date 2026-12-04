@@ -4371,6 +4371,228 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertFalse(fc_gate_res.ok)
             self.assertIn("00_input/author_info.json", fc_gate_res.detail)
 
+    def test_28_build_docx_tables_precede_figure_legends_restore_portrait_and_bind_baseline(self):
+        """Universal Bug 18 verification: build_docx.py natively emits References -> Tables (Portrait/Landscape) -> Figure legends (Portrait, new page), passes package_content baseline capture, and blocks table-after-legends or unseparated-legends regressions."""
+        from docx import Document
+        from docx.enum.section import WD_ORIENT
+        from docx.oxml.ns import qn
+        from manuscript import build_docx
+        from tables.threeline import write_workbook
+        from wfcore import figurelegends, packagecontent, submission, submissionlayout
+        from wfcore.readiness import atomic_json
+        from wfcore.state import State
+
+        with tempfile.TemporaryDirectory(prefix="medpaper_bug18_") as td:
+            proj = Path(td)
+            for d in ("01_protocol", "04_tables/main", "05_figures/out", "06_refs", "08_submission/integration", "08_submission/bundle"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+
+            # Build Table 1 (portrait, 3 cols) and Table 2 (wide landscape, 9 cols)
+            t1_xlsx = proj / "04_tables/main/Table_1.xlsx"
+            write_workbook(t1_xlsx, [
+                {
+                    "sheet": "Table 1",
+                    "title": "Table 1. Baseline clinical characteristics of the cohort",
+                    "header": ["Variable", "Control (n = 200)", "Intervention (n = 200)"],
+                    "rows": [
+                        ["Age, mean (SD), years", "61.4 (8.2)", "61.8 (7.9)"],
+                        ["Female sex, n (%)", "96 (48.0)", "102 (51.0)"],
+                    ],
+                    "footnotes": ["Abbreviations: SD, standard deviation."],
+                }
+            ])
+
+            t2_xlsx = proj / "04_tables/main/Table_2.xlsx"
+            write_workbook(t2_xlsx, [
+                {
+                    "sheet": "Table 2",
+                    "title": "Table 2. Multivariable time-to-event outcomes across prespecified clinical strata",
+                    "header": ["Endpoint", "Events/N", "Model 1 HR", "Model 1 P", "Model 2 HR", "Model 2 P", "Model 3 HR", "Model 3 P", "Interaction P"],
+                    "rows": [
+                        ["Primary composite", "84/400", "0.74 (0.58-0.94)", "0.014", "0.76 (0.59-0.97)", "0.028", "0.77 (0.60-0.99)", "0.041", "0.42"],
+                    ],
+                    "footnotes": ["Abbreviations: HR, hazard ratio."],
+                }
+            ])
+
+            state = State(proj, ".wf").create("medpaper", "1.32.0", "S23_package")
+            state.data["current"] = "S23_package"
+            state.data["journal_context_required"] = False
+            state.save()
+
+            tables_spec = proj / "08_submission/integration/main_tables.json"
+            atomic_json(tables_spec, {
+                "tables": [
+                    {"id": "Table 1", "file": "04_tables/main/Table_1.xlsx", "sheet": "Table 1", "orientation": "portrait"},
+                    {"id": "Table 2", "file": "04_tables/main/Table_2.xlsx", "sheet": "Table 2", "orientation": "landscape"},
+                ]
+            })
+
+            atomic_json(proj / "01_protocol/artifact_plan.json", {
+                "main_tables": [
+                    {"id": "Table 1", "file": "04_tables/main/Table_1.xlsx"},
+                    {"id": "Table 2", "file": "04_tables/main/Table_2.xlsx"},
+                ],
+                "supp_tables": [],
+                "main_figures": [
+                    {"id": "Figure 1", "file": "05_figures/out/Figure_1.png"},
+                ],
+                "supp_figures": [],
+            })
+
+            atomic_json(proj / "08_submission/target_journal.json", {
+                "journal": "Journal of Clinical Synthesis",
+                "issn": "1234-5679",
+                "article_type": "Original Article",
+                "blinded_main_manuscript": True,
+            })
+            atomic_json(proj / "08_submission/submission_requirements.json", {
+                "article_type": "Original Article",
+                "blinding": {"mode": "double_blind", "source": "Official author instructions"},
+                "word_count": {"source": "Official guide", "include_sections": ["Introduction", "Methods", "Results", "Discussion"], "limit": 4000},
+            })
+            style_path = proj / "08_submission/docx_style.json"
+            atomic_json(style_path, {
+                "paper_size": "A4",
+                "margins_in": 1.0,
+                "font_family": "Times New Roman",
+                "body_font_pt": 12,
+                "title_font_pt": 14,
+                "section_heading_font_pt": 12,
+                "subsection_heading_font_pt": 12,
+                "line_spacing": 2.0,
+                "paragraph_spacing_after_pt": 0,
+                "all_text_black": True,
+                "external_hyperlinks": False,
+                "page_numbers": True,
+                "reference_separator": "space",
+                "figure_legend_scope": "main",
+            })
+
+            bib_path = proj / "06_refs/refs.bib"
+            bib_path.write_text(
+                "@article{trial2024,\n"
+                "  author = {Adams, Laura and Chen, Wei},\n"
+                "  title = {Prospective Evaluation of Biomarker Guided Therapy},\n"
+                "  journal = {Journal of Clinical Medicine},\n"
+                "  year = {2024},\n"
+                "  volume = {18},\n"
+                "  pages = {101--112}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            ms_md = proj / "08_submission/integration/full_manuscript.md"
+            ms_md.write_text(
+                "# Prospective Clinical Cohort Analysis of Guided Therapy Outcomes\n\n"
+                "# Abstract\n\nBackground and summary of clinical cohort findings across treatment arms.\n\n"
+                "Keywords: cohort study, clinical outcomes, guided therapy\n\n"
+                "# Introduction\n\nPrior clinical evidence established baseline risk [@trial2024].\n\n"
+                "# Methods\n\nEligible adults were followed prospectively.\n\n"
+                "# Results\n\nBaseline characteristics (Table 1), multivariable hazards (Table 2), and cumulative incidence (Figure 1) were evaluated.\n\n"
+                "# Discussion\n\nPrincipal findings align with biological expectations.\n\n"
+                "# References\n\n::: {#refs}\n:::\n\n"
+                "# Figure legends\n\n"
+                "## Figure 1\n\nCumulative incidence curves across treatment groups over 36 months with shaded 95% confidence intervals.\n",
+                encoding="utf-8",
+            )
+
+            ms_docx = proj / "08_submission/bundle/manuscript.docx"
+            with mock.patch.dict(os.environ, {"MEDPAPER_PROJECT": str(proj)}):
+                rc = build_docx.main([
+                    "build",
+                    "--kind", "manuscript",
+                    "--input", str(ms_md),
+                    "--bibliography", str(bib_path),
+                    "--csl", "vancouver",
+                    "--tables-json", str(tables_spec),
+                    "--style-config", str(style_path),
+                    "--output", str(ms_docx),
+                ])
+            self.assertEqual(rc, 0)
+
+            # 1) Verify body element sequence is strictly: References -> Table 1 -> Table 2 -> Figure legends
+            built_doc = Document(ms_docx)
+            children = list(built_doc.element.body)
+            idx_ref = next(
+                i for i, el in enumerate(children)
+                if el.tag == qn("w:p") and "".join(t.text or "" for t in el.iter(qn("w:t"))).strip() == "References"
+            )
+            tbl_positions = [i for i, el in enumerate(children) if el.tag == qn("w:tbl")]
+            self.assertEqual(len(tbl_positions), 2)
+            idx_leg = next(
+                i for i, el in enumerate(children)
+                if el.tag == qn("w:p") and "".join(t.text or "" for t in el.iter(qn("w:t"))).strip() == "Figure legends"
+            )
+            self.assertLess(idx_ref, tbl_positions[0])
+            self.assertLess(tbl_positions[0], tbl_positions[1])
+            self.assertLess(tbl_positions[1], idx_leg)
+
+            # 2) Verify section orientations: Body(Portrait) -> Table1(Portrait) -> Table2(Landscape) -> Figure legends(Portrait!)
+            self.assertEqual(len(built_doc.sections), 4)
+            self.assertEqual(built_doc.sections[0].orientation, WD_ORIENT.PORTRAIT)
+            self.assertEqual(built_doc.sections[1].orientation, WD_ORIENT.PORTRAIT)
+            self.assertEqual(built_doc.sections[2].orientation, WD_ORIENT.LANDSCAPE)
+            self.assertGreater(built_doc.sections[2].page_width, built_doc.sections[2].page_height)
+            self.assertEqual(built_doc.sections[3].orientation, WD_ORIENT.PORTRAIT)
+            self.assertLess(built_doc.sections[3].page_width, built_doc.sections[3].page_height)
+
+            # Confirm no redundant <w:br w:type="page"/> was injected at start of Figure legends on top of the section break
+            leg_p = children[idx_leg]
+            self.assertEqual(
+                [br for br in leg_p.iter(qn("w:br")) if br.get(qn("w:type")) == "page"],
+                [],
+            )
+
+            # 3) Verify package_content baseline capture & verify succeed cleanly on the native build output!
+            atomic_json(proj / "08_submission/bundle/manifest.json", {
+                "items": [{"role": "manuscript", "file": "08_submission/bundle/manuscript.docx", "upload": True}],
+            })
+            packagecontent.write_baseline(proj, replace=True)
+            ok_base, base_details, _ = packagecontent.verify_baseline(proj)
+            self.assertTrue(ok_base, msg=base_details)
+
+            # Verify docx_sections cleanly isolates References and Figure legends from table captions/notes
+            _, sec_map, _ = submission.docx_sections(ms_docx)
+            self.assertNotIn("Multivariable time-to-event", sec_map.get("References", ""))
+            self.assertIn("Cumulative incidence curves", sec_map.get("Figure legends", ""))
+
+            # 4) Negative guard A: if the section break between Table 2 and Figure legends is removed
+            # (even though Table 1 still has a section break!), docx_figure_legends_starts_on_new_page MUST fail!
+            import xml.etree.ElementTree as ET
+            import zipfile
+
+            unsep_docx = proj / "08_submission/bundle/unseparated_legends.docx"
+            bad_doc = Document(ms_docx)
+            # Remove the section break attached to Table 2's trailing footnote paragraph (immediately preceding Figure legends)
+            for k in range(tbl_positions[1], idx_leg):
+                el = list(bad_doc.element.body)[k]
+                if el.tag == qn("w:p"):
+                    ppr = el.find(qn("w:pPr"))
+                    if ppr is not None:
+                        sect = ppr.find(qn("w:sectPr"))
+                        if sect is not None:
+                            ppr.remove(sect)
+            bad_doc.save(unsep_docx)
+            with zipfile.ZipFile(unsep_docx) as zf:
+                bad_root = ET.fromstring(zf.read("word/document.xml"))
+            self.assertFalse(figurelegends.docx_figure_legends_starts_on_new_page(bad_root, proj))
+
+            # 5) Negative guard B: placing a table AFTER Figure legends MUST fail docx_table_placement_problems!
+            rev_docx = proj / "08_submission/bundle/reversed_order.docx"
+            rev_doc = Document()
+            rev_doc.add_paragraph("Title")
+            rev_doc.add_paragraph("References")
+            rev_doc.add_paragraph("1. Adams L, Chen W. J Clin Med. 2024;18:101-112.")
+            rev_doc.add_paragraph("Figure legends")
+            rev_doc.add_paragraph("Figure 1. Curve.")
+            rev_doc.add_section()
+            rev_doc.add_paragraph("Table 1. Misplaced after Figure legends")
+            rev_doc.add_table(rows=2, cols=2)
+            rev_doc.save(rev_docx)
+            rev_probs = submissionlayout.docx_table_placement_problems(rev_docx, proj, tables_mode="after_references")
+            self.assertTrue(any("appear after Figure legends" in p for p in rev_probs), msg=rev_probs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -66,8 +66,71 @@ def _geometry(section, orientation: str, style: dict) -> None:
         numbering.attrib.pop(qn("w:start"), None)
 
 
+def _strip_leading_page_break(p_elem) -> None:
+    """Remove a leading explicit <w:br w:type='page'/> before visible text when a section break already starts a new page."""
+    for run in list(p_elem.findall(qn("w:r"))):
+        has_visible = any((t.text or "").strip() for t in run.findall(qn("w:t")))
+        for br in list(run.findall(qn("w:br"))):
+            if br.get(qn("w:type")) == "page" and not has_visible:
+                run.remove(br)
+        if has_visible:
+            for node in list(run):
+                if node.tag == qn("w:br") and node.get(qn("w:type")) == "page":
+                    run.remove(node)
+                elif node.tag == qn("w:t") and (node.text or "").strip():
+                    break
+            break
+        if len(run) == 0 or (len(run) == 1 and run[0].tag == qn("w:rPr")):
+            p_elem.remove(run)
+
+
+def _detach_trailing_figure_legends(doc, project: Path) -> list:
+    """Detach '# Figure legends' and its body paragraphs after References so tables precede Figure legends."""
+    from .figurelegends import figure_legends_heading_aliases, references_heading_aliases
+
+    ref_names = references_heading_aliases(project)
+    leg_names = figure_legends_heading_aliases(project)
+    body = doc.element.body
+    children = list(body)
+    ref_idx: int | None = None
+    leg_idx: int | None = None
+    for idx, child in enumerate(children):
+        if child.tag != qn("w:p"):
+            continue
+        txt = "".join(t.text or "" for t in child.iter(qn("w:t"))).strip()
+        if not txt:
+            continue
+        has_tbl_bm = any(
+            b.get(qn("w:name"), "").startswith("medpaper_tblnote_")
+            for b in child.findall(qn("w:bookmarkStart"))
+        )
+        if has_tbl_bm:
+            continue
+        if txt.casefold() in ref_names and ref_idx is None:
+            ref_idx = idx
+        elif ref_idx is not None and txt.casefold() in leg_names and leg_idx is None:
+            leg_idx = idx
+            break
+    if ref_idx is None or leg_idx is None:
+        return []
+    tail = [el for el in children[leg_idx:] if el.tag != qn("w:sectPr")]
+    if not tail or any(el.tag == qn("w:tbl") for el in tail):
+        return []
+    for el in tail:
+        body.remove(el)
+    if tail[0].tag == qn("w:p"):
+        _strip_leading_page_break(tail[0])
+    return tail
+
+
 def append_tables(doc, project: Path, entries: list[dict], style: dict, *, _mark_bookmarks: bool = True) -> None:
     from openpyxl import load_workbook
+    detached_legends: list = []
+    if _mark_bookmarks and entries:
+        from .submissionlayout import figure_legends_position_policy
+        leg_pos, _ = figure_legends_position_policy(project)
+        if leg_pos == "after_tables":
+            detached_legends = _detach_trailing_figure_legends(doc, project)
     bm_id = _next_bookmark_id(doc) if _mark_bookmarks else 0
     bm_seq = 0
     for entry in entries:
@@ -227,6 +290,11 @@ def append_tables(doc, project: Path, entries: list[dict], style: dict, *, _mark
                     bm_id += 1
         finally:
             workbook.close()
+    if detached_legends:
+        leg_section = doc.add_section(WD_SECTION_START.NEW_PAGE)
+        _geometry(leg_section, "portrait", style)
+        for elem in detached_legends:
+            leg_section._sectPr.addprevious(elem)
 
 
 def _next_bookmark_id(doc) -> int:

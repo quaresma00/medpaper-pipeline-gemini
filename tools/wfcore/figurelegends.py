@@ -185,8 +185,19 @@ def docx_figure_legends_starts_on_new_page(root: ET.Element, project=None) -> bo
     if ref_idx is None or leg_idx is None:
         return True
 
-    # 1) Check any paragraph between ref_idx and leg_idx - 1 for a page break or section break
-    for k in range(ref_idx, leg_idx):
+    # Locate the last visible content block (non-empty <w:p> or <w:tbl>) immediately preceding Figure legends
+    prev_idx = ref_idx
+    for k in range(leg_idx - 1, ref_idx - 1, -1):
+        elem = children[k]
+        if elem.tag == f"{{{W}}}tbl":
+            prev_idx = k
+            break
+        if elem.tag == f"{{{W}}}p" and "".join(t.text or "" for t in elem.findall(".//w:t", NS)).strip():
+            prev_idx = k
+            break
+
+    # 1) Check any paragraph between prev_idx and leg_idx - 1 for a page break or section break
+    for k in range(prev_idx, leg_idx):
         elem = children[k]
         if elem.tag != f"{{{W}}}p":
             continue

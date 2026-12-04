@@ -74,6 +74,37 @@ def _load_plan(project: Path) -> dict:
     return {}
 
 
+def figure_legends_position_policy(project: Path | None) -> tuple[str, list[str]]:
+    """Return ('after_tables' | 'before_tables', problems); defaults to standard medical 'after_tables'."""
+    pos = "after_tables"
+    problems: list[str] = []
+    if project is None:
+        return pos, problems
+    req_path = project / REQ_REL
+    if not req_path.is_file():
+        return pos, problems
+    try:
+        req = json.loads(req_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return pos, [f"{REQ_REL}: invalid JSON ({exc})"]
+    dp = req.get("display_placement")
+    if not isinstance(dp, dict):
+        return pos, problems
+    leg_cfg = dp.get("figure_legends", dp.get("figure_legends_position"))
+    if leg_cfg is None:
+        return pos, problems
+    if leg_cfg == "after_tables" or (isinstance(leg_cfg, dict) and leg_cfg.get("mode", "after_tables") == "after_tables"):
+        return "after_tables", problems
+    if isinstance(leg_cfg, dict) and leg_cfg.get("mode") == "before_tables":
+        problems.extend(verify_sourced_clause(project, leg_cfg, "display_placement.figure_legends"))
+        return "before_tables", problems
+    problems.append(
+        "display_placement.figure_legends defaults to 'after_tables' (References -> Tables -> Figure legends); "
+        "switching to 'before_tables' requires an object with mode='before_tables' and a verified verbatim official guideline quote"
+    )
+    return pos, problems
+
+
 def display_placement_policy(project: Path) -> tuple[str, str, list[str]]:
     """Return (figures_mode, tables_mode, problems)."""
     figures_mode = "separate_files"
@@ -120,6 +151,8 @@ def display_placement_policy(project: Path) -> tuple[str, str, list[str]]:
                 "'separate_files_only' requires an object with a verified verbatim official guideline quote"
             )
 
+    _, leg_pos_problems = figure_legends_position_policy(project)
+    problems.extend(leg_pos_problems)
     return figures_mode, tables_mode, problems
 
 
@@ -213,18 +246,13 @@ def docx_table_placement_problems(
     if body is None:
         return [f"{docx_path.name}: missing w:body"]
 
-    ref_aliases = {"references"}
-    if project is not None:
-        from .journalspec import aliases, load as load_target
-        try:
-            mapped = aliases(load_target(project))
-            if "References" in mapped:
-                ref_aliases.add(mapped["References"].strip().casefold())
-        except Exception:  # noqa: BLE001
-            pass
+    from .figurelegends import figure_legends_heading_aliases, references_heading_aliases
+    ref_aliases = references_heading_aliases(project)
+    leg_aliases = figure_legends_heading_aliases(project)
 
     children = list(body)
     ref_index: int | None = None
+    leg_index: int | None = None
     table_indices: list[int] = []
     table_ids: list[str] = []
 
@@ -232,8 +260,14 @@ def docx_table_placement_problems(
         local = elem.tag.rsplit("}", 1)[-1]
         if local == "p":
             txt = "".join(t.text or "" for t in elem.findall(".//w:t", NS)).strip()
-            if txt.casefold() in ref_aliases and ref_index is None:
+            has_tbl_bm = any(
+                b.get(f"{{{W_NS}}}name", "").startswith("medpaper_tblnote_")
+                for b in elem.findall("w:bookmarkStart", NS)
+            )
+            if not has_tbl_bm and txt.casefold() in ref_aliases and ref_index is None:
                 ref_index = idx
+            elif not has_tbl_bm and ref_index is not None and txt.casefold() in leg_aliases and leg_index is None:
+                leg_index = idx
         elif local == "tbl":
             table_indices.append(idx)
             cap = elem.find("w:tblPr/w:tblCaption", NS)
@@ -295,6 +329,23 @@ def docx_table_placement_problems(
                     if not has_between_break:
                         problems.append(
                             f"{docx_path.name}: multiple tables share a page; each table after References must occupy its own page"
+                        )
+            if leg_index is not None:
+                leg_pos, _ = figure_legends_position_policy(project)
+                if leg_pos == "after_tables":
+                    after_leg = [i for i in table_indices if i > leg_index]
+                    if after_leg:
+                        problems.append(
+                            f"{docx_path.name}: {len(after_leg)} table(s) appear after Figure legends; "
+                            "standard medical manuscript order is References -> Tables -> Figure legends "
+                            "(rebuild via tools/manuscript/build_docx.py)"
+                        )
+                elif leg_pos == "before_tables":
+                    before_leg = [i for i in table_indices if ref_index < i < leg_index]
+                    if before_leg:
+                        problems.append(
+                            f"{docx_path.name}: journal rule requires Figure legends before Tables, "
+                            f"but {len(before_leg)} table(s) precede Figure legends"
                         )
 
     if check_planned_main_tables and project is not None:
