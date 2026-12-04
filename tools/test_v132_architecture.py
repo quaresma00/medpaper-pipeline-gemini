@@ -4159,6 +4159,218 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             self.assertFalse(closed_bad_beta.ok)
             self.assertIn("08_submission/bundle/manuscript.docx", closed_bad_beta.detail)
 
+    def test_27_s24_lifecycle_checks_decoupled_during_rework_and_enforced_at_stage_gate(self):
+        """Universal Bug 17 verification: discussion_review_verified and final_copy_verified are excluded from scoped rework checks (including legacy persisted R*.json) so S24 journal-switch and presentation rounds can close before starting P002, while S24 stage gates strictly enforce both."""
+        from wfcore import journalcontext as jc
+        from wfcore import registry, reviewrounds as rr, revision
+        from wfcore.checks import Ctx, get as get_check, load_all
+        from wfcore.packagefreeze import _sha256
+        from wfcore.readiness import atomic_json
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        with tempfile.TemporaryDirectory(prefix="medpaper_bug17_") as td:
+            proj = Path(td)
+            state = State(proj, ".wf").create("medpaper", "1.32.0", "S24_package_human_review")
+            state.data["current"] = "S24_package_human_review"
+            state.save()
+
+            (proj / "00_input").mkdir(parents=True, exist_ok=True)
+            author_file = proj / "00_input/author_info.json"
+            author_file.write_text(json.dumps({"corresponding": {"email": "lead@example.org"}}), encoding="utf-8")
+
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FRZ_27"})):
+                jc.begin(proj, {
+                    "journal": "Synthetic Journal Alpha",
+                    "issn": "1111-2222",
+                    "article_type": "Original Article",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://alpha.example.org/guide",
+                })
+
+            # Seed Journal Alpha's completed P001 review round and frozen audit report
+            (proj / "08_submission/bundle").mkdir(parents=True, exist_ok=True)
+            ms_alpha = proj / "08_submission/bundle/manuscript.txt"
+            ms_alpha.write_text("Synthetic clinical cohort upload for Alpha.", encoding="utf-8")
+            atomic_json(proj / "08_submission/bundle/manifest.json", {
+                "items": [{"role": "manuscript", "file": "08_submission/bundle/manuscript.txt"}],
+            })
+            p001 = rr.start(proj, "package")
+            self.assertEqual(p001["id"], "P001")
+            p001_headings = [
+                "Reader comprehension",
+                "Medical presentation",
+                "Discussion audit",
+                "Editorial screening and low-level errors",
+                "Guideline compliance",
+            ]
+            p001_body = "\n\n".join(
+                f"## {h}\n"
+                "Discussion avoids restating Results numbers, compares findings with prior cohort studies and explains "
+                "heterogeneity reasons, evaluates biological mechanisms, and states clinical implications for practice."
+                for h in p001_headings
+            )
+            p001_meta = {
+                "reviewed_artifacts": p001["reviewed_artifacts"],
+                "findings": [],
+                "finding_inventory_complete": True,
+                "section_verdicts": {h: "no_actionable_findings" for h in p001_headings},
+            }
+            p001_rep = proj / "temp/p001_report.md"
+            p001_rep.parent.mkdir(parents=True, exist_ok=True)
+            p001_rep.write_text(p001_body + "\n```json\n" + json.dumps(p001_meta) + "\n```\n", encoding="utf-8")
+            rr.attach(proj, "package", p001_rep)
+            rr.close(proj, "package", [], [], 0)
+            rr.decide(proj, "package", "no_further_review", "我确认这一版")
+            (proj / "08_submission/independent_submission_audit.md").write_text(
+                "# Verdict\n\nPASS\n\nFreeze ID: ALPHA_27\n", encoding="utf-8"
+            )
+
+            # 1) Open S24 journal-switch round R008
+            r008 = {
+                "schema_version": 2,
+                "round_id": "R008",
+                "status": "active",
+                "review_stage": "S24_package_human_review",
+                "baseline": revision.snapshot(proj),
+                "items": [{
+                    "id": "R008-01",
+                    "kind": "journal-switch",
+                    "owning_stage": "S20_journal",
+                    "change_type": "administrative",
+                    "affected_sources": ["08_submission/target_journal.json"],
+                    "status": "pending",
+                }],
+            }
+            revision.plan_scope(proj, pipe, r008)
+            planned_check_names = {row["spec"]["check"] for row in r008["checks"]}
+            # Post-close review/freeze lifecycle gates MUST NOT be in scoped revision checks
+            self.assertNotIn("discussion_review_verified", planned_check_names)
+            self.assertNotIn("final_copy_verified", planned_check_names)
+            self.assertNotIn("review_round_approved", planned_check_names)
+            # Meanwhile prose Discussion quality gate MUST remain enforced!
+            self.assertIn("discussion_discipline", planned_check_names)
+
+            atomic_json(proj / ".wf/revisions/R008.json", r008)
+            state = State(proj, ".wf").load()
+            state.data["active_revision_round"] = "R008"
+            state.save()
+
+            # Switch to Journal Beta: archives package.json and independent_submission_audit.md!
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FRZ_27"})):
+                jc.begin(proj, {
+                    "journal": "Synthetic Journal Beta",
+                    "issn": "5555-6666",
+                    "article_type": "Original Article",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://beta.example.org/guide",
+                })
+            self.assertIsNone(rr.latest(proj, "package"))
+            self.assertFalse((proj / "08_submission/independent_submission_audit.md").exists())
+
+            # 2) Forward compatibility: even if a pre-upgrade persisted R008.json still listed
+            # discussion_review_verified / final_copy_verified in r008["checks"], _selected_checks filters them out!
+            legacy_r008 = {
+                **r008,
+                "checks": [
+                    *r008["checks"],
+                    {"stage": "S24_package_human_review", "spec": {"check": "discussion_review_verified", "since": "1.28.0"}},
+                    {"stage": "S24_package_human_review", "spec": {"check": "final_copy_verified"}},
+                ],
+            }
+            selected_names = {row["spec"]["check"] for row in revision._selected_checks(State(proj, ".wf").load(), legacy_r008)}
+            self.assertNotIn("discussion_review_verified", selected_names)
+            self.assertNotIn("final_copy_verified", selected_names)
+            self.assertIn("discussion_discipline", selected_names)
+
+            # 3) Close R008, start P002 for Journal Beta, and prove S24 stage gate STILL strictly enforces Discussion audit!
+            state = State(proj, ".wf").load()
+            state.data.pop("active_revision_round", None)
+            state.save()
+            (proj / "08_submission/bundle").mkdir(parents=True, exist_ok=True)
+            ms_beta = proj / "08_submission/bundle/manuscript.txt"
+            ms_beta.write_text("Synthetic clinical cohort upload for Beta.", encoding="utf-8")
+            atomic_json(proj / "08_submission/bundle/manifest.json", {
+                "items": [{"role": "manuscript", "file": "08_submission/bundle/manuscript.txt"}],
+            })
+
+            # Before P002 attaches a report, S24 stage gate discussion_review_verified MUST fail
+            s24_ctx = Ctx(pipe, State(proj, ".wf").load(), proj, pipe.stage("S24_package_human_review"), {"since": "1.28.0"})
+            pre_p002_res = get_check("discussion_review_verified")(s24_ctx)
+            self.assertFalse(pre_p002_res.ok)
+
+            p002 = rr.start(proj, "package")
+            self.assertEqual(p002["id"], "P002")
+            self.assertEqual(p002["mode"], "full")
+
+            # Attach a P002 report that OMITS ## Discussion audit -> S24 stage gate MUST reject it!
+            incomplete_headings = [
+                "Reader comprehension",
+                "Medical presentation",
+                "Editorial screening and low-level errors",
+                "Guideline compliance",
+            ]
+            bad_body = "\n\n".join(
+                f"## {h}\n"
+                "Synthetic independent reviewer observation covering cohort population, endpoint scale, denominators, and guideline rules."
+                for h in incomplete_headings
+            )
+            bad_meta = {
+                "reviewed_artifacts": p002["reviewed_artifacts"],
+                "findings": [],
+                "finding_inventory_complete": True,
+                "section_verdicts": {h: "no_actionable_findings" for h in incomplete_headings},
+            }
+            bad_rep = proj / "temp/p002_bad.md"
+            bad_rep.write_text(bad_body + "\n```json\n" + json.dumps(bad_meta) + "\n```\n", encoding="utf-8")
+            rr.attach(proj, "package", bad_rep)
+            missing_disc_audit = get_check("discussion_review_verified")(s24_ctx)
+            self.assertFalse(missing_disc_audit.ok)
+            self.assertIn("Discussion audit", missing_disc_audit.detail)
+
+            # Restart as P003 with complete ## Discussion audit -> S24 stage gate MUST pass!
+            p003 = rr.restart(proj, "package", "Re-run independent audit with required Discussion audit section.")
+            self.assertEqual(p003["id"], "P003")
+            good_body = "\n\n".join(
+                f"## {h}\n"
+                "Discussion avoids restating Results tables, compares findings with prior published studies and explains "
+                "reasons for differences, examines biological mechanisms, and outlines clinical implications."
+                for h in p001_headings
+            )
+            good_meta = {
+                "reviewed_artifacts": p003["reviewed_artifacts"],
+                "findings": [],
+                "finding_inventory_complete": True,
+                "section_verdicts": {h: "no_actionable_findings" for h in p001_headings},
+            }
+            good_rep = proj / "temp/p003_good.md"
+            good_rep.write_text(good_body + "\n```json\n" + json.dumps(good_meta) + "\n```\n", encoding="utf-8")
+            rr.attach(proj, "package", good_rep)
+            ok_disc_audit = get_check("discussion_review_verified")(s24_ctx)
+            self.assertTrue(ok_disc_audit.ok, msg=ok_disc_audit.detail)
+
+            # 4) Verify final_copy_verified still enforces binding drift at S24 stage gate when PASS_AUTHOR_FINAL_COPY is set
+            state = State(proj, ".wf").load()
+            state.record_decision("submission_package_independent_audit", "PASS_AUTHOR_FINAL_COPY", "Bound to author final copy")
+            (proj / "08_submission/final_copy").mkdir(parents=True, exist_ok=True)
+            fc_file = proj / "08_submission/final_copy/manuscript.txt"
+            fc_file.write_text("Author copy.", encoding="utf-8")
+            atomic_json(proj / ".wf/final_copy.json", {
+                "source_freeze_id": "BETA_FRZ",
+                "check": {
+                    "ok": True,
+                    "files": {"08_submission/final_copy/manuscript.txt": _sha256(fc_file)},
+                    "bindings": {"00_input/author_info.json": "stale_hash_before_amendment"},
+                },
+            })
+            fc_gate_res = get_check("final_copy_verified")(
+                Ctx(pipe, State(proj, ".wf").load(), proj, pipe.stage("S24_package_human_review"), {})
+            )
+            self.assertFalse(fc_gate_res.ok)
+            self.assertIn("00_input/author_info.json", fc_gate_res.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

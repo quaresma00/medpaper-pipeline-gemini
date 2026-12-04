@@ -15,6 +15,7 @@ LIFECYCLE_CHECKS = {
     "no_future_artifacts", "single_section_written", "temp_clean", "revision_rounds_closed",
     "manuscript_review_package_current", "s19_review_release_explicit", "review_round_approved", "scientific_master_frozen",
     "bundle_matches_freeze", "submission_audit_matches_freeze", "prewrite_review_verified",
+    "discussion_review_verified", "final_copy_verified",
 }
 REVIEW_OUTPUTS = {
     "04_displays/prewrite_review.md",
@@ -371,6 +372,8 @@ def _selected_checks(state, revision):
     )
     for row in revision["checks"]:
         spec = row["spec"]
+        if spec["check"] in LIFECYCLE_CHECKS:
+            continue
         if s24_presentation and spec["check"] in {"polish_snapshot_exists", "polish_preserves_facts"}:
             continue
         if spec["check"] in {"prose_not_lists", "display_numbering_consistent", "journal_profile_valid"} and state.pin_excludes(row["stage"], spec.get("since")):
