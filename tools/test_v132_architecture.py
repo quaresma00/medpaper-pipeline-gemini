@@ -3951,6 +3951,214 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
                 else:
                     os.environ["MEDPAPER_PROJECT"] = old_env
 
+    def test_26_s24_journal_switch_full_lifecycle_archive_and_receipt_isolation(self) -> None:
+        """Universal Bug 16 verification: S24 journal-switch exempts byte-archived S24 review outputs/locks, avoids false deleted_files on independent_submission_audit.md, and isolates prior-journal receipts."""
+        from docx import Document
+        from wfcore import determinism, journalcontext as jc, registry, revision
+        from wfcore.checks import Ctx, get as get_check, load_all
+        from wfcore.packagefreeze import _sha256
+        from wfcore.readiness import atomic_json
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "project"
+            for d in (
+                "00_input",
+                "07_manuscript",
+                "08_submission/bundle",
+                "08_submission/integration",
+                ".wf/revisions",
+            ):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            state = State(proj).create("medpaper", "1.32.0", "S24_package_human_review")
+
+            # Seed shared author_info & frozen science
+            author_file = proj / "00_input/author_info.json"
+            author_file.write_text(json.dumps({"corresponding": {"email": "lead@example.org"}}, indent=2), encoding="utf-8")
+            (proj / "07_manuscript/full_manuscript.md").write_text("# Title\n\n# Abstract\n\nFrozen science.\n", encoding="utf-8")
+
+            # Seed Journal A (double-blind, completed S24 review + freeze + locks + prior closed round R001)
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FREEZE_1"})):
+                jc.begin(proj, {
+                    "journal": "Synthetic Journal Alpha",
+                    "issn": "1111-2222",
+                    "article_type": "Original Article",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://alpha.example.org/guide",
+                })
+            tp_docx_a = proj / "08_submission/bundle/title_page.docx"
+            tp_docx_a.parent.mkdir(parents=True, exist_ok=True)
+            doc_tp = Document()
+            doc_tp.add_paragraph("Journal Alpha separate title page")
+            doc_tp.save(tp_docx_a)
+            ms_docx_a = proj / "08_submission/bundle/manuscript.docx"
+            doc_ms_a = Document()
+            doc_ms_a.add_paragraph("Journal Alpha blinded manuscript")
+            doc_ms_a.save(ms_docx_a)
+
+            # Prior closed S24 round R001 under Journal Alpha (touched 00_input/author_info.json + 08_submission/bundle/title_page.docx)
+            r001 = {
+                "schema_version": 2,
+                "round_id": "R001",
+                "status": "complete",
+                "review_stage": "S24_package_human_review",
+                "baseline": {},
+                "allowed_files": ["00_input/author_info.json", "08_submission/bundle/title_page.docx"],
+                "validation": {
+                    "ok": True,
+                    "input_signature": "sig_r001",
+                    "results": [{"check": "author_placement_consistent", "ok": True}],
+                    "artifact_hashes": {
+                        "00_input/author_info.json": _sha256(author_file),
+                        "08_submission/bundle/title_page.docx": _sha256(tp_docx_a),
+                    },
+                    "artifact_content": {
+                        "08_submission/bundle/title_page.docx": determinism.content_sha256(tp_docx_a),
+                    },
+                },
+                "items": [{
+                    "id": "R001-01",
+                    "kind": "title-page-or-statements",
+                    "status": "done",
+                    "validated_by": ["author_placement_consistent"],
+                    "changed_files": [
+                        determinism.receipt(author_file, "00_input/author_info.json"),
+                        determinism.receipt(tp_docx_a, "08_submission/bundle/title_page.docx"),
+                    ],
+                }],
+            }
+            atomic_json(proj / ".wf/revisions/R001.json", r001)
+
+            # Create Journal Alpha's S24 review outputs & .wf journal locks BEFORE starting journal-switch R002
+            (proj / "08_submission/package_human_review.md").write_text("# Package presented\nAlpha review.\n", encoding="utf-8")
+            (proj / "08_submission/independent_submission_audit.md").write_text("# Verdict\n\nPASS\n\nFreeze ID: ALPHA_FRZ\n", encoding="utf-8")
+            (proj / "08_submission/package_review_freeze.json").write_text(json.dumps({"freeze_id": "ALPHA_FRZ"}), encoding="utf-8")
+            (proj / ".wf/benchmark_journal_lock.json").write_text(json.dumps({"journal": "Alpha"}), encoding="utf-8")
+            (proj / ".wf/executor_acceptance_journal_pre.json").write_text(json.dumps({"stage": "S22"}), encoding="utf-8")
+            (proj / ".wf/executor_acceptance_journal_final.json").write_text(json.dumps({"stage": "S23"}), encoding="utf-8")
+
+            # Open active journal-switch round R002 at S24
+            r002 = {
+                "schema_version": 2,
+                "round_id": "R002",
+                "status": "active",
+                "review_stage": "S24_package_human_review",
+                "baseline": revision.snapshot(proj),
+                "items": [{
+                    "id": "R002-01",
+                    "kind": "journal-switch",
+                    "owning_stage": "S20_journal",
+                    "change_type": "administrative",
+                    "affected_sources": ["08_submission/target_journal.json"],
+                    "status": "pending",
+                }],
+            }
+            revision.plan_scope(proj, pipe, r002)
+            # Confirm independent_submission_audit.md is protected in REVIEW_OUTPUTS (not in allowed_files)
+            self.assertNotIn("08_submission/independent_submission_audit.md", r002["allowed_files"])
+            self.assertNotIn("08_submission/package_human_review.md", r002["allowed_files"])
+            self.assertNotIn("08_submission/package_review_freeze.json", r002["allowed_files"])
+
+            atomic_json(proj / ".wf/revisions/R002.json", r002)
+            state.load()
+            state.data["active_revision_round"] = "R002"
+            state.save()
+
+            # Execute journal.py begin for Journal Beta (single-blind, no separate title_page.docx!)
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FREEZE_1"})):
+                beta_ctx = jc.begin(proj, {
+                    "journal": "Synthetic Journal Beta",
+                    "issn": "3333-4444",
+                    "article_type": "Original Research",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://beta.example.org/guide",
+                })
+            arch_dir = proj / str(beta_ctx["previous_archive"])
+            self.assertTrue((arch_dir / "package_human_review.md").is_file())
+            self.assertTrue((arch_dir / "independent_submission_audit.md").is_file())
+            self.assertTrue((arch_dir / "package_review_freeze.json").is_file())
+            self.assertFalse((proj / "08_submission/package_human_review.md").exists())
+
+            # 1) Core Bug 16 check: archived S24 review outputs & journal locks produce ZERO scope_problems!
+            self.assertEqual(revision.scope_problems(proj, r002), [])
+
+            # Negative guard A: tampering with or deleting the archive copy (simulating unarchived deletion) MUST fail scope_problems!
+            saved_arch_rev = (arch_dir / "package_human_review.md").read_bytes()
+            (arch_dir / "package_human_review.md").write_bytes(b"corrupted archive bytes")
+            bad_scope = revision.scope_problems(proj, r002)
+            self.assertTrue(any("08_submission/package_human_review.md" in p for p in bad_scope), msg=bad_scope)
+            (arch_dir / "package_human_review.md").write_bytes(saved_arch_rev)
+            self.assertEqual(revision.scope_problems(proj, r002), [])
+
+            # 2) Build Journal Beta's non-blinded manuscript.docx (no title_page.docx!), close R002, then freeze S24 for Journal Beta
+            (proj / "08_submission/bundle").mkdir(parents=True, exist_ok=True)
+            ms_docx_b = proj / "08_submission/bundle/manuscript.docx"
+            doc_ms_b = Document()
+            doc_ms_b.add_paragraph("Journal Beta non-blinded manuscript with page-1 authors")
+            doc_ms_b.save(ms_docx_b)
+
+            files_now = revision.snapshot(proj)
+            allowed_set = set(r002["allowed_files"])
+            r002["validation"] = {
+                "ok": True,
+                "input_signature": "sig_r002",
+                "results": [{"check": "journal_workspace_ready", "ok": True}],
+                "artifact_hashes": {
+                    rel: _sha256(proj / rel)
+                    for rel in files_now
+                    if revision.is_in_allowed_scope(rel, allowed_set) and not revision.renewable(rel)
+                },
+                "deleted_files": sorted(
+                    rel for rel in r002["baseline"]
+                    if rel not in files_now and revision.is_in_allowed_scope(rel, allowed_set) and not revision.renewable(rel)
+                ),
+                "artifact_content": {
+                    "08_submission/bundle/manuscript.docx": determinism.content_sha256(ms_docx_b),
+                },
+            }
+            self.assertNotIn("08_submission/independent_submission_audit.md", r002["validation"]["deleted_files"])
+            r002["items"][0].update({
+                "status": "done",
+                "validated_by": ["journal_workspace_ready"],
+                "changed_files": [
+                    determinism.receipt(proj / "08_submission/target_journal.json", "08_submission/target_journal.json"),
+                    determinism.receipt(ms_docx_b, "08_submission/bundle/manuscript.docx"),
+                ],
+            })
+            r002["status"] = "complete"
+            atomic_json(proj / ".wf/revisions/R002.json", r002)
+            state.load()
+            state.data.pop("active_revision_round", None)
+            state.save()
+
+            # Now create Journal Beta's fresh S24 review outputs (package_human_review.md, independent_submission_audit.md, package_review_freeze.json)
+            (proj / "08_submission/package_human_review.md").write_text("# Package presented\nBeta review.\n", encoding="utf-8")
+            (proj / "08_submission/independent_submission_audit.md").write_text("# Verdict\n\nPASS\n\nFreeze ID: BETA_FRZ\n", encoding="utf-8")
+            (proj / "08_submission/package_review_freeze.json").write_text(json.dumps({"freeze_id": "BETA_FRZ"}), encoding="utf-8")
+
+            s24_ctx = Ctx(pipe, state.load(), proj, pipe.stage("S24_package_human_review"), {})
+            closed_ok = get_check("revision_rounds_closed")(s24_ctx)
+            self.assertTrue(closed_ok.ok, msg=closed_ok.detail)
+
+            # Negative guard B: cross-journal shared source (00_input/author_info.json from R001) MUST still be drift-protected!
+            good_author_bytes = author_file.read_bytes()
+            author_file.write_text(json.dumps({"corresponding": {"email": "tampered@example.org"}}), encoding="utf-8")
+            closed_bad_shared = get_check("revision_rounds_closed")(s24_ctx)
+            self.assertFalse(closed_bad_shared.ok)
+            self.assertIn("00_input/author_info.json", closed_bad_shared.detail)
+            author_file.write_bytes(good_author_bytes)
+
+            # Negative guard C: post-closure drift on Journal Beta's own manuscript.docx (R002) MUST still fail!
+            doc_tamper = Document(ms_docx_b)
+            doc_tamper.add_paragraph("Unapproved post-closure edit")
+            doc_tamper.save(ms_docx_b)
+            closed_bad_beta = get_check("revision_rounds_closed")(s24_ctx)
+            self.assertFalse(closed_bad_beta.ok)
+            self.assertIn("08_submission/bundle/manuscript.docx", closed_bad_beta.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

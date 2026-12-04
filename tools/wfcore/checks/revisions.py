@@ -99,6 +99,20 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
         same_checkpoint = not (
             round_idx is not None and round_idx < ctx.stage.index and round_idx < current_state_idx
         )
+        items = revision.get("items")
+        is_journal_switch_round = bool(
+            isinstance(items, list)
+            and any(isinstance(it, dict) and it.get("kind") in {"journal", "journal-switch"} for it in items)
+        )
+        if same_checkpoint and is_journal_switch_round:
+            v2_ok = revision.get("schema_version") != 2 or bool(revision.get("validation", {}).get("ok"))
+            if v2_ok:
+                from ..revision import JOURNAL_CONTROL_LOCKS
+                for old_rel in [
+                    k for k in latest_receipts
+                    if k.startswith("08_submission/") or k in JOURNAL_CONTROL_LOCKS
+                ]:
+                    del latest_receipts[old_rel]
         if revision.get("schema_version") == 2:
             from ..revision import is_in_allowed_scope
             proof = revision.get("validation", {})
@@ -119,7 +133,6 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
                     for rel in sorted(deleted_set):
                         if not renewable(rel):
                             latest_receipts[rel] = (path.name, "scoped validation", {"path": rel, "deleted": True, "sha256": "DELETED"})
-        items = revision.get("items")
         if not isinstance(items, list) or not items:
             problems.append(f"{path.name}: no revision items")
             continue

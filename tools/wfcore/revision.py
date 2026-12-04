@@ -16,8 +16,19 @@ LIFECYCLE_CHECKS = {
     "manuscript_review_package_current", "s19_review_release_explicit", "review_round_approved", "scientific_master_frozen",
     "bundle_matches_freeze", "submission_audit_matches_freeze", "prewrite_review_verified",
 }
-REVIEW_OUTPUTS = {"04_displays/prewrite_review.md", "07_manuscript/human_review.md", "07_manuscript/scientific_master_freeze.json",
-                  "08_submission/package_human_review.md", "08_submission/package_review_freeze.json"}
+REVIEW_OUTPUTS = {
+    "04_displays/prewrite_review.md",
+    "07_manuscript/human_review.md",
+    "07_manuscript/scientific_master_freeze.json",
+    "08_submission/package_human_review.md",
+    "08_submission/independent_submission_audit.md",
+    "08_submission/package_review_freeze.json",
+}
+JOURNAL_CONTROL_LOCKS = {
+    ".wf/benchmark_journal_lock.json",
+    ".wf/executor_acceptance_journal_pre.json",
+    ".wf/executor_acceptance_journal_final.json",
+}
 
 
 def active(project: Path) -> dict | None:
@@ -155,6 +166,7 @@ def scope_problems(project: Path, revision: dict, files: dict | None = None) -> 
     before, now = revision.get("baseline", {}), snapshot(project) if files is None else files
     allowed = set(revision.get("allowed_files", []))
     changed = {rel for rel in set(before) | set(now) if before.get(rel) != now.get(rel)}
+    is_journal_switch = any(i["kind"] in {"journal", "journal-switch"} for i in revision["items"])
     # Only renewable source receipts/cache and backstage QC can be control maintenance.
     # Manuscripts, results, scripts, figures and tables are never exempt.
     def maintenance(rel):
@@ -162,10 +174,30 @@ def scope_problems(project: Path, revision: dict, files: dict | None = None) -> 
             return True
         # A new journal may preserve the old integration/bundle, but only as byte-identical
         # new archive files. Existing archived attempts are never mutable control records.
-        if (any(i["kind"] in {"journal", "journal-switch"} for i in revision["items"]) and rel not in before
-                and rel.startswith("08_submission/journal_archives/")):
-            tail = rel.split("/", 3)[-1]
-            return before.get("08_submission/" + tail) == now.get(rel)
+        if is_journal_switch:
+            if rel not in before and rel.startswith("08_submission/journal_archives/"):
+                tail = rel.split("/", 3)[-1]
+                return before.get("08_submission/" + tail) == now.get(rel)
+            # Symmetric counterpart: S24 review outputs and journal locks moved byte-for-byte
+            # into journal_archives/ or .wf/journal_attempts/ by journal.py begin.
+            if rel in before and rel not in now:
+                if rel.startswith("08_submission/") and rel in REVIEW_OUTPUTS:
+                    tail = rel.removeprefix("08_submission/")
+                    return any(
+                        arch_rel.startswith("08_submission/journal_archives/")
+                        and len(arch_rel.split("/", 3)) == 4
+                        and arch_rel.split("/", 3)[-1] == tail
+                        and now.get(arch_rel) == before[rel]
+                        for arch_rel in now
+                    )
+                if rel in JOURNAL_CONTROL_LOCKS:
+                    sub = rel.removeprefix(".wf/")
+                    attempts_dir = project / ".wf/journal_attempts"
+                    if attempts_dir.is_dir():
+                        return any(
+                            cand.is_file() and _sha256(cand) == before[rel]
+                            for cand in attempts_dir.glob(f"*/{sub}")
+                        )
         return False
     return [f"unplanned change: {rel}" for rel in sorted(changed - allowed) if not maintenance(rel)]
 
@@ -281,6 +313,8 @@ def plan_scope(project: Path, pipeline, revision: dict) -> None:
         controls.add("08_submission/integration/journal_workspace.json")
     if "S20_journal" in stages:
         controls.add("08_submission/journal_context.json")
+    if journal_change:
+        controls.update(JOURNAL_CONTROL_LOCKS)
     if "S05_analysis" in stages:
         controls.update({"03_analysis/analysis_log.md", "03_analysis/notes.md", "03_analysis/method_scan.md"})
     if "S10_tables" in stages:
