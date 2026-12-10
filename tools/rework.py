@@ -438,9 +438,11 @@ def _cmd_mark(args, project: Path, state: State) -> int:
                 continue
             src = project / rel
             base_dig = baseline_map.get(rel)
-            if base_dig is not None and not src.exists():
-                if (rel in candidate_rels or scoped.is_in_allowed_scope(rel, allowed_scope)) and rel not in deleted_arg:
-                    deleted_arg.append(rel)
+            if not src.exists():
+                archived = scoped.find_journal_switch_archive(project, revision, rel)
+                if base_dig is not None or archived is not None:
+                    if (rel in candidate_rels or scoped.is_in_allowed_scope(rel, allowed_scope)) and rel not in deleted_arg:
+                        deleted_arg.append(rel)
             elif src.is_file():
                 cur_dig = current_map.get(rel) or _sha256_file(src)
                 if base_dig is None or base_dig.casefold() != cur_dig.casefold():
@@ -458,7 +460,9 @@ def _cmd_mark(args, project: Path, state: State) -> int:
             raise ValueError(f"unsafe changed-file path: {rel}")
         source = project / rel
         if not source.is_file():
-            hint = " (use --deleted-file or --auto-changed if intentionally removed)" if Path(rel).as_posix() in revision.get("baseline", {}) else ""
+            norm_hint = Path(rel).as_posix()
+            can_del = norm_hint in revision.get("baseline", {}) or scoped.find_journal_switch_archive(project, revision, norm_hint) is not None
+            hint = " (use --deleted-file or --auto-changed if intentionally removed/archived)" if can_del else ""
             raise ValueError(f"changed file does not exist: {rel}{hint}")
         normalized = Path(rel).as_posix()
         changed_names.add(normalized)
@@ -478,9 +482,19 @@ def _cmd_mark(args, project: Path, state: State) -> int:
         checked_files.append({"path":normalized,"sha256":digest}); changed_names.add(normalized)
     for rel in deleted_arg:
         normalized, source = scoped._safe_path(project, rel)
-        if normalized not in revision.get("baseline", {}) or source.exists():
+        if source.exists():
             raise ValueError("deletion receipt needs an existing baseline source that is now absent")
-        changed.append({"path": normalized, "deleted": True, "sha256": "DELETED"}); changed_names.add(normalized)
+        in_baseline = normalized in revision.get("baseline", {})
+        archived = scoped.find_journal_switch_archive(project, revision, normalized)
+        if not in_baseline and archived is None:
+            raise ValueError(
+                "deletion receipt needs an existing baseline source (or a real 08_submission/journal_archives copy in a journal-switch round) that is now absent"
+            )
+        del_receipt: dict = {"path": normalized, "deleted": True, "sha256": "DELETED"}
+        if archived is not None:
+            del_receipt["archived_to"], del_receipt["archived_sha256"] = archived
+        changed.append(del_receipt)
+        changed_names.add(normalized)
     required_sources = {Path(rel).as_posix() for rel in item.get("affected_sources", [])}
     missing_sources = sorted(required_sources - changed_names)
     if missing_sources:

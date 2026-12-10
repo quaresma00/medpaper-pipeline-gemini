@@ -240,9 +240,11 @@ def admin_scrub(text: str, project: Path, rel: str) -> str:
             pass
         for renderer in (render_author_lines, render_title_page_extra_lines):
             try:
-                for line in renderer(project):
-                    if line and re.search(r"\d", line):
-                        identifiers.add(line.strip())
+                for block in renderer(project):
+                    for subline in str(block).splitlines():
+                        cleaned_sub = re.sub(r"^#{1,6}\s+", "", subline.strip()).strip()
+                        if cleaned_sub and re.search(r"\d", cleaned_sub):
+                            identifiers.add(cleaned_sub)
             except Exception:
                 pass
 

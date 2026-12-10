@@ -63,7 +63,8 @@ def sync_author_profile(
             k: v for k, v in data.items()
             if k in {
                 "authors", "affiliations", "corresponding", "funding",
-                "conflicts_of_interest", "declarations_of_interest", "competing_interests", "acknowledgements",
+                "conflicts_of_interest", "declarations_of_interest", "competing_interests",
+                "acknowledgements", "acknowledgments", "code_availability",
             }
         }
         atomic_json(prof, reusable)
@@ -504,7 +505,7 @@ _TITLE_PAGE_META_LINE_RE = re.compile(
 )
 
 _STATEMENT_SPECS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
-    ("author_contributions", ("author_contributions", "contributions", "credit_roles", "credit"), "Author contributions"),
+    ("author_contributions", ("author_contributions", "authors_contributions", "contributions", "credit_roles", "credit"), "Author contributions"),
     ("final_approval", ("final_approval", "author_approval"), "Author approval"),
     (
         "conflicts",
@@ -513,12 +514,35 @@ _STATEMENT_SPECS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ),
     ("funding", ("funding", "grants", "financial_support"), "Funding"),
     ("ethics", ("ethics_approval", "ethical_approval", "ethics", "irb_approval"), "Ethical approval"),
+    ("consent_to_participate", ("consent_to_participate",), "Consent to participate"),
+    ("consent_for_publication", ("consent_for_publication",), "Consent for publication"),
     ("consent", ("informed_consent", "patient_consent", "consent"), "Informed consent"),
     ("acknowledgements", ("acknowledgements", "acknowledgments"), "Acknowledgements"),
-    ("data_availability", ("data_availability", "data_sharing"), "Data availability"),
-    ("registration", ("trial_registration", "clinical_trial_registration", "registration"), "Registration"),
+    (
+        "data_availability",
+        ("availability_of_data_and_material", "availability_of_data_and_materials", "data_and_materials_availability", "data_availability", "data_sharing"),
+        None,
+    ),
+    ("code_availability", ("code_availability", "software_availability"), "Code availability"),
+    ("registration", ("trial_registration", "clinical_trial_registration", "clinical_trial_number", "registration"), "Registration"),
     ("guarantor", ("guarantor",), "Guarantor"),
     ("prior_presentation", ("prior_presentation", "preprint"), "Prior presentation"),
+)
+
+_SECTIONED_DECLARATION_ORDER: tuple[str, ...] = (
+    "funding",
+    "conflicts",
+    "ethics",
+    "consent_to_participate",
+    "consent_for_publication",
+    "consent",
+    "data_availability",
+    "code_availability",
+    "author_contributions",
+    "final_approval",
+    "registration",
+    "guarantor",
+    "prior_presentation",
 )
 
 _CONFLICT_KEY_LABELS = {
@@ -527,12 +551,38 @@ _CONFLICT_KEY_LABELS = {
     "disclosures": "Disclosures",
 }
 
+_DATA_AVAILABILITY_KEY_LABELS = {
+    "availability_of_data_and_material": "Availability of data and material",
+    "availability_of_data_and_materials": "Availability of data and materials",
+    "data_and_materials_availability": "Availability of data and materials",
+}
+
+
+def sanitize_statement_urls(text: str) -> str:
+    """Strip http(s):// URL schemes in administrative statements so Pandoc never emits active Word hyperlinks."""
+    if not text or ("http://" not in text.casefold() and "https://" not in text.casefold()):
+        return text
+    cleaned = re.sub(r"<https?://([^>\s]+)>", r"\1", text, flags=re.I)
+
+    def _strip_md_link(match: re.Match[str]) -> str:
+        lbl = match.group(1).strip()
+        raw_url = match.group(2).strip()
+        bare_url = re.sub(r"^https?://", "", raw_url, flags=re.I)
+        bare_lbl = re.sub(r"^https?://", "", lbl, flags=re.I)
+        if bare_lbl.rstrip("/").casefold() == bare_url.rstrip("/").casefold():
+            return bare_url
+        return f"{lbl} ({bare_url})"
+
+    cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", _strip_md_link, cleaned, flags=re.I)
+    cleaned = re.sub(r"\bhttps?://(?=\S)", "", cleaned, flags=re.I)
+    return _norm_ws(cleaned)
+
 
 def _format_statement_value(raw: object) -> str:
     if raw is None or isinstance(raw, bool):
         return ""
     if isinstance(raw, str):
-        return _norm_ws(raw)
+        return sanitize_statement_urls(_norm_ws(raw))
     if isinstance(raw, list):
         parts = [_format_statement_value(item) for item in raw]
         return "; ".join(p for p in parts if p)
@@ -546,7 +596,60 @@ def _format_statement_value(raw: object) -> str:
             if fv:
                 items.append(f"{str(k).strip()}: {fv}")
         return "; ".join(items)
-    return _norm_ws(str(raw))
+    return sanitize_statement_urls(_norm_ws(str(raw)))
+
+
+def _norm_typography(value: str) -> str:
+    """Normalize Pandoc smart quotes/dashes for single-source DOCX text comparison without relaxing factual text."""
+    trans = str.maketrans({
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+    })
+    return _norm_ws(value.translate(trans).replace("--", "-"))
+
+
+def _flatten_blocks_for_docx(blocks: list[str]) -> list[str]:
+    """Expand Markdown blocks (including # / ## headings and multi-paragraph entries) into expected DOCX paragraphs."""
+    flat: list[str] = []
+    for block in blocks:
+        for raw_line in str(block).splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            unheaded = re.sub(r"^#{1,6}\s+", "", stripped)
+            norm = _norm_typography(unheaded)
+            if norm:
+                flat.append(norm)
+    return flat
+
+
+def _resolve_statement_label(
+    slot: str,
+    matched_key: str,
+    default_lbl: str | None,
+    custom_labels: dict[str, str],
+    *,
+    sectioned: bool,
+) -> str:
+    custom = custom_labels.get(slot) or custom_labels.get(matched_key.casefold())
+    if custom:
+        return custom
+    if slot == "conflicts":
+        return _CONFLICT_KEY_LABELS.get(matched_key, "Conflicts of interest")
+    if slot == "data_availability":
+        if matched_key in _DATA_AVAILABILITY_KEY_LABELS:
+            return _DATA_AVAILABILITY_KEY_LABELS[matched_key]
+        return "Availability of data and material" if sectioned else "Data availability"
+    if slot == "ethics" and sectioned:
+        return "Ethical approval" if matched_key == "ethical_approval" else "Ethics approval"
+    if slot == "author_contributions" and matched_key == "authors_contributions":
+        return "Authors' contributions"
+    return default_lbl or slot.replace("_", " ").capitalize()
 
 
 def render_title_page_extra_lines(project: Path) -> list[str]:
@@ -578,6 +681,8 @@ def render_title_page_extra_lines(project: Path) -> list[str]:
         return "", ""
 
     custom_labels: dict[str, str] = {}
+    decl_style: str | None = None
+    decl_heading: str | None = None
     for cfg_rel in (TARGET_REL, REQ_REL):
         cfg_p = project / cfg_rel
         if cfg_p.is_file():
@@ -585,10 +690,36 @@ def render_title_page_extra_lines(project: Path) -> list[str]:
                 cfg_doc = json.loads(cfg_p.read_text(encoding="utf-8"))
                 if isinstance(cfg_doc.get("title_page_labels"), dict):
                     custom_labels.update({str(k).strip().casefold(): str(v).strip() for k, v in cfg_doc["title_page_labels"].items() if str(v).strip()})
+                if cfg_doc.get("title_page_declarations_style"):
+                    decl_style = str(cfg_doc["title_page_declarations_style"]).strip().casefold()
+                if cfg_doc.get("title_page_declarations_heading"):
+                    decl_heading = str(cfg_doc["title_page_declarations_heading"]).strip()
             except (OSError, json.JSONDecodeError):
                 pass
     if isinstance(facts.get("title_page_labels"), dict):
         custom_labels.update({str(k).strip().casefold(): str(v).strip() for k, v in facts["title_page_labels"].items() if str(v).strip()})
+    if facts.get("title_page_declarations_style"):
+        decl_style = str(facts["title_page_declarations_style"]).strip().casefold()
+    if facts.get("title_page_declarations_heading"):
+        decl_heading = str(facts["title_page_declarations_heading"]).strip()
+
+    sectioned_markers = (
+        "consent_to_participate",
+        "consent_for_publication",
+        "code_availability",
+        "availability_of_data_and_material",
+        "availability_of_data_and_materials",
+    )
+    if decl_style in {"inline", "flat"}:
+        sectioned = False
+    elif decl_style in {"sectioned", "declarations_section", "headings", "structured"} or decl_heading:
+        sectioned = True
+    elif isinstance(facts.get("declarations"), dict) and bool(facts.get("declarations")):
+        sectioned = True
+    elif any((k in facts and _format_statement_value(facts[k])) or (k in nested_stmts and _format_statement_value(nested_stmts[k])) for k in sectioned_markers):
+        sectioned = True
+    else:
+        sectioned = False
 
     stmt_policy = facts.get("title_page_statements")
     if stmt_policy is None:
@@ -609,10 +740,11 @@ def render_title_page_extra_lines(project: Path) -> list[str]:
         rt_label = custom_labels.get("running_title", "Running title")
         extra.append(f"{rt_label}: {rt_val}")
 
+    explicit_list = isinstance(stmt_policy, list)
     include_slots: list[str] | None = None
     if stmt_policy is False or (isinstance(stmt_policy, str) and stmt_policy.strip().casefold() in {"none", "false", "off"}):
         include_slots = []
-    elif isinstance(stmt_policy, list):
+    elif explicit_list:
         alias_to_slot = {alias.casefold(): slot for slot, aliases, _ in _STATEMENT_SPECS for alias in (slot, *aliases)}
         include_slots = []
         for raw_s in stmt_policy:
@@ -624,29 +756,53 @@ def render_title_page_extra_lines(project: Path) -> list[str]:
 
     if include_slots:
         spec_by_slot = {slot: (aliases, default_lbl) for slot, aliases, default_lbl in _STATEMENT_SPECS}
-        for slot in include_slots:
-            if slot not in spec_by_slot:
-                continue
-            aliases, default_lbl = spec_by_slot[slot]
-            matched_key, val = _lookup(aliases)
-            if not val:
-                continue
-            label = (
-                custom_labels.get(slot)
-                or custom_labels.get(matched_key.casefold())
-                or (_CONFLICT_KEY_LABELS.get(matched_key, "Conflicts of interest") if slot == "conflicts" else default_lbl)
-                or slot.replace("_", " ").capitalize()
+        if sectioned:
+            if "acknowledgements" in include_slots:
+                ack_aliases, ack_default = spec_by_slot["acknowledgements"]
+                ack_key, ack_val = _lookup(ack_aliases)
+                if ack_val:
+                    ack_lbl = _resolve_statement_label("acknowledgements", ack_key, ack_default, custom_labels, sectioned=True)
+                    ack_clean = re.sub(rf"^{re.escape(ack_lbl)}\s*:\s*", "", ack_val, flags=re.I).strip() or ack_val
+                    extra.append(f"# {ack_lbl}\n\n{ack_clean}")
+            ordered_decl_slots = (
+                [s for s in include_slots if s != "acknowledgements"]
+                if explicit_list
+                else [s for s in _SECTIONED_DECLARATION_ORDER if s in include_slots]
             )
-            if re.match(rf"^{re.escape(label)}\s*:", val, re.I):
-                extra.append(val)
-            else:
-                extra.append(f"{label}: {val}")
+            decl_blocks: list[str] = []
+            for slot in ordered_decl_slots:
+                if slot not in spec_by_slot:
+                    continue
+                aliases, default_lbl = spec_by_slot[slot]
+                matched_key, val = _lookup(aliases)
+                if not val:
+                    continue
+                label = _resolve_statement_label(slot, matched_key, default_lbl, custom_labels, sectioned=True)
+                clean_val = re.sub(rf"^{re.escape(label)}\s*:\s*", "", val, flags=re.I).strip() or val
+                decl_blocks.append(f"## {label}\n\n{clean_val}")
+            if decl_blocks:
+                top_decl = decl_heading or custom_labels.get("declarations_heading") or "Declarations"
+                extra.append(f"# {top_decl}")
+                extra.extend(decl_blocks)
+        else:
+            for slot in include_slots:
+                if slot not in spec_by_slot:
+                    continue
+                aliases, default_lbl = spec_by_slot[slot]
+                matched_key, val = _lookup(aliases)
+                if not val:
+                    continue
+                label = _resolve_statement_label(slot, matched_key, default_lbl, custom_labels, sectioned=False)
+                if re.match(rf"^{re.escape(label)}\s*:", val, re.I):
+                    extra.append(val)
+                else:
+                    extra.append(f"{label}: {val}")
 
     raw_custom = facts.get("title_page_extra") or facts.get("title_page_lines")
     if isinstance(raw_custom, list):
         for entry in raw_custom:
             if isinstance(entry, str) and entry.strip():
-                extra.append(_norm_ws(entry))
+                extra.append(sanitize_statement_urls(_norm_ws(entry)))
             elif isinstance(entry, dict):
                 lbl = str(entry.get("label", "")).strip()
                 val = _format_statement_value(entry.get("value"))
@@ -770,11 +926,9 @@ def verify_author_placement(project: Path, stage_id: str) -> list[str]:
     if problems:
         return problems
 
-    expected_title = resolve_manuscript_title(project)
-    expected_lines = [_norm_ws(line.replace("\u00a0", " ")) for line in render_author_lines(project)]
-    expected_tp_lines = expected_lines + [
-        _norm_ws(line.replace("\u00a0", " ")) for line in render_title_page_extra_lines(project)
-    ]
+    expected_title = _norm_typography(resolve_manuscript_title(project))
+    expected_lines = [_norm_typography(line) for line in render_author_lines(project)]
+    expected_tp_lines = _flatten_blocks_for_docx([*render_author_lines(project), *render_title_page_extra_lines(project)])
 
     tp_md = project / TITLE_PAGE_MD_REL
     if needs_sep:
@@ -829,9 +983,9 @@ def verify_author_placement(project: Path, stage_id: str) -> list[str]:
     else:
         ms_title, ms_front = _docx_front_paragraphs(ms_files[0])
         if ms_has_authors:
-            if _norm_ws(ms_title) != _norm_ws(expected_title):
+            if _norm_typography(ms_title) != expected_title:
                 problems.append("manuscript.docx first-page title differs from selected title")
-            if ms_front != expected_lines:
+            if [_norm_typography(x) for x in ms_front] != expected_lines:
                 problems.append(
                     "non-blinded manuscript.docx page 1 lacks the exact single-source author block "
                     "(title, authors, affiliations, corresponding author + contact, ORCID); rebuild with build_docx.py"
@@ -847,7 +1001,7 @@ def verify_author_placement(project: Path, stage_id: str) -> list[str]:
             problems.append("separate title_page.docx upload is required by blinding/guideline rule but missing from manifest")
         else:
             tp_title, tp_front = _docx_front_paragraphs(tp_files[0])
-            if _norm_ws(tp_title) != _norm_ws(expected_title) or tp_front != expected_tp_lines:
+            if _norm_typography(tp_title) != expected_title or [_norm_typography(x) for x in tp_front] != expected_tp_lines:
                 problems.append(
                     "title_page.docx diverges from single-source 00_input/author_info.json; "
                     "run author_block.py sync and rebuild title_page.docx"

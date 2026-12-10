@@ -163,6 +163,42 @@ def guard_outputs(project: Path, outputs: list[Path]) -> None:
             raise ValueError(f"out-of-scope build: {rel}; declare its dependency before writing")
 
 
+def find_journal_switch_archive(project: Path, revision: dict, rel: str) -> tuple[str, str] | None:
+    """Locate a real journal_archives / journal_attempts copy created during a journal-switch round."""
+    items = revision.get("items")
+    if not isinstance(items, list) or not any(
+        isinstance(i, dict) and i.get("kind") in {"journal", "journal-switch"} for i in items
+    ):
+        return None
+    before = revision.get("baseline", {})
+    norm = rel.replace("\\", "/")
+    if norm.startswith("08_submission/") and not norm.startswith(("08_submission/journal_archives/", "08_submission/releases/")):
+        sub_rel = norm.removeprefix("08_submission/")
+        archives_root = project / "08_submission/journal_archives"
+        if archives_root.is_dir():
+            for arch_dir in sorted(archives_root.iterdir(), reverse=True):
+                if not arch_dir.is_dir():
+                    continue
+                prefix = f"08_submission/journal_archives/{arch_dir.name}/"
+                # Only attempts archived during THIS round (absent from pre-round baseline) qualify
+                if any(k.startswith(prefix) for k in before):
+                    continue
+                cand = arch_dir / sub_rel
+                if cand.is_file():
+                    return cand.relative_to(project).as_posix(), _sha256(cand)
+    if norm in JOURNAL_CONTROL_LOCKS:
+        sub_rel = norm.removeprefix(".wf/")
+        attempts_root = project / ".wf/journal_attempts"
+        if attempts_root.is_dir():
+            for att_dir in sorted(attempts_root.iterdir(), reverse=True):
+                if not att_dir.is_dir():
+                    continue
+                cand = att_dir / sub_rel
+                if cand.is_file():
+                    return cand.relative_to(project).as_posix(), _sha256(cand)
+    return None
+
+
 def scope_problems(project: Path, revision: dict, files: dict | None = None) -> list[str]:
     before, now = revision.get("baseline", {}), snapshot(project) if files is None else files
     allowed = set(revision.get("allowed_files", []))
@@ -174,11 +210,23 @@ def scope_problems(project: Path, revision: dict, files: dict | None = None) -> 
         if renewable(rel) or is_in_allowed_scope(rel, allowed):
             return True
         # A new journal may preserve the old integration/bundle, but only as byte-identical
-        # new archive files. Existing archived attempts are never mutable control records.
+        # new archive files (or files legitimately created/updated in allowed scope during the
+        # same round prior to journal.py begin). Historical pre-round archives stay immutable.
         if is_journal_switch:
             if rel not in before and rel.startswith("08_submission/journal_archives/"):
-                tail = rel.split("/", 3)[-1]
-                return before.get("08_submission/" + tail) == now.get(rel)
+                parts = rel.split("/", 3)
+                if len(parts) == 4:
+                    attempt, tail = parts[2], parts[3]
+                    attempt_prefix = f"08_submission/journal_archives/{attempt}/"
+                    if any(k.startswith(attempt_prefix) for k in before):
+                        return False
+                    orig_rel = "08_submission/" + tail
+                    if before.get(orig_rel) == now.get(rel):
+                        return True
+                    # Same-round file created/edited inside allowed scope (never REVIEW_OUTPUTS) before switch
+                    if orig_rel not in REVIEW_OUTPUTS and is_in_allowed_scope(orig_rel, allowed):
+                        return True
+                return False
             # Symmetric counterpart: S24 review outputs and journal locks moved byte-for-byte
             # into journal_archives/ or .wf/journal_attempts/ by journal.py begin.
             if rel in before and rel not in now:

@@ -138,6 +138,16 @@ def revision_rounds_closed(ctx: Ctx) -> Result:
             continue
         for item in items:
             item_id = item.get("id", "unknown")
+            if same_checkpoint and isinstance(item, dict) and item.get("kind") in {"journal", "journal-switch"}:
+                from ..revision import JOURNAL_CONTROL_LOCKS, find_journal_switch_archive
+                for old_rel in list(latest_receipts):
+                    if not (old_rel.startswith("08_submission/") or old_rel in JOURNAL_CONTROL_LOCKS):
+                        continue
+                    _, _, rec_obj = latest_receipts[old_rel]
+                    if isinstance(rec_obj, dict) and not rec_obj.get("deleted") and not (ctx.project / old_rel).exists():
+                        archived = find_journal_switch_archive(ctx.project, revision, old_rel)
+                        if archived is not None and str(rec_obj.get("sha256", "")).casefold() == archived[1].casefold():
+                            del latest_receipts[old_rel]
             if item.get("status") != "done" or not item.get("validated_by"):
                 problems.append(f"{path.name}/{item_id}: not completed and validated")
                 continue

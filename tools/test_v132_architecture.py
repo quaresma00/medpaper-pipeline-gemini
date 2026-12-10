@@ -4593,6 +4593,366 @@ jsonlite::write_json(meta, "{meta_shared}", auto_unbox=TRUE, null="null")
             rev_probs = submissionlayout.docx_table_placement_problems(rev_docx, proj, tables_mode="after_references")
             self.assertTrue(any("appear after Figure legends" in p for p in rev_probs), msg=rev_probs)
 
+    def test_29_sectioned_title_page_declarations_url_sanitization_and_docx_parity(self):
+        """Universal Bug 19 verification: single-source title page supports structured # Acknowledgements + # Declarations (8 subsections), strips http(s):// URL schemes to prevent Word hyperlinks, and passes real Pandoc build_docx + verify_author_placement."""
+        from docx import Document
+        from manuscript import build_docx
+        from wfcore import authorblock, journalspec
+        from wfcore.readiness import atomic_json
+        from wfcore.state import State
+
+        with tempfile.TemporaryDirectory(prefix="medpaper_bug19_") as td:
+            proj = Path(td)
+            for d in ("00_input", "01_protocol", "07_manuscript", "08_submission/integration", "08_submission/bundle"):
+                (proj / d).mkdir(parents=True, exist_ok=True)
+            state = State(proj, ".wf").create("medpaper", "1.32.0", "S23_package")
+            state.data["current"] = "S23_package"
+            state.data["journal_context_required"] = False
+            state.save()
+
+            (proj / "07_manuscript/title.md").write_text(
+                "# Prospective Biomarker Trajectories and Functional Aging Outcomes in Older Adults\n",
+                encoding="utf-8",
+            )
+            atomic_json(proj / "01_protocol/artifact_plan.json", {
+                "main_figures": [], "supp_figures": [], "main_tables": [], "supp_tables": [],
+            })
+            atomic_json(proj / "08_submission/target_journal.json", {
+                "journal": "International Journal of Population Medicine",
+                "issn": "2222-3333",
+                "article_type": "Original Article",
+                "blinded_main_manuscript": True,
+                "guidelines_url": "https://journal.example.org/instructions",
+            })
+            atomic_json(proj / "08_submission/submission_requirements.json", {
+                "article_type": "Original Article",
+                "required_upload_roles": ["manuscript", "title_page", "cover_letter"],
+                "blinding": {"mode": "double_blind", "source": "Official instructions"},
+                "word_count": {"source": "Official instructions", "include_sections": ["Introduction", "Methods", "Results", "Discussion"], "limit": 4500},
+            })
+            style_path = proj / "08_submission/docx_style.json"
+            atomic_json(style_path, {
+                "paper_size": "A4",
+                "margins_in": 1.0,
+                "font_family": "Times New Roman",
+                "body_font_pt": 12,
+                "title_font_pt": 14,
+                "section_heading_font_pt": 12,
+                "subsection_heading_font_pt": 12,
+                "line_spacing": 2.0,
+                "paragraph_spacing_after_pt": 0,
+                "all_text_black": True,
+                "external_hyperlinks": False,
+                "page_numbers": True,
+                "reference_separator": "space",
+            })
+
+            author_payload = {
+                "authors": [
+                    {
+                        "name": "Clara Lindqvist",
+                        "degrees": "MD, PhD",
+                        "affiliations": [1],
+                        "orcid": "0000-0002-1825-0097",
+                    },
+                    {
+                        "name": "Henrik Solberg",
+                        "degrees": "PhD",
+                        "affiliations": [1],
+                        "orcid": None,
+                        "orcid_absent_reason": "Co-author has not registered an ORCID identifier.",
+                    },
+                ],
+                "affiliations": [
+                    "Department of Geriatric Epidemiology, Nordic Clinical Institute, Stockholm 17177, Sweden",
+                ],
+                "corresponding": {
+                    "name": "Clara Lindqvist",
+                    "address": "Department of Geriatric Epidemiology, Nobels Vag 12, Stockholm 17177, Sweden",
+                    "phone": "+46-8-524-80000",
+                    "email": "clara.lindqvist@example.org",
+                },
+                "acknowledgements": "We thank the longitudinal cohort field investigators and participants across 28 survey centers.",
+                "funding": "This study received no external grant funding.",
+                "competing_interests": "The authors declare that they have no competing interests.",
+                "ethics_approval": "Approved by the Institutional Review Board (Approval No. IRB00001052-11015).",
+                "consent_to_participate": "Written informed consent was obtained from all participants prior to enrollment.",
+                "consent_for_publication": "Not applicable because all analyzed records are fully de-identified.",
+                "availability_of_data_and_material": "De-identified cohort datasets are publicly accessible at https://public-cohort.example.org/datasets/v4 upon registration.",
+                "code_availability": "Reproducible R and Python analysis scripts are archived at [analysis repository](https://code.example.org/clinical/aging-pipeline).",
+                "authors_contributions": {
+                    "Clara Lindqvist": ["Conceptualization", "Methodology", "Writing - original draft"],
+                    "Henrik Solberg": ["Formal analysis", "Validation", "Writing - review & editing"],
+                },
+            }
+            atomic_json(proj / "00_input/author_info.json", author_payload)
+
+            tp_md = authorblock.sync_title_page_markdown(proj)
+            self.assertIsNotNone(tp_md)
+            rendered = tp_md.read_text(encoding="utf-8")
+
+            # 1) Verify # Acknowledgements and # Declarations with all 8 subsections are present
+            self.assertIn("# Acknowledgements\n\nWe thank the longitudinal cohort", rendered)
+            self.assertIn("# Declarations", rendered)
+            for sub in (
+                "## Funding",
+                "## Competing interests",
+                "## Ethics approval",
+                "## Consent to participate",
+                "## Consent for publication",
+                "## Availability of data and material",
+                "## Code availability",
+                "## Authors' contributions",
+            ):
+                self.assertIn(sub, rendered)
+
+            # 2) Verify URL schemes were stripped cleanly while preserving domain/path text
+            self.assertNotIn("https://", rendered)
+            self.assertNotIn("http://", rendered)
+            self.assertIn("public-cohort.example.org/datasets/v4", rendered)
+            self.assertIn("code.example.org/clinical/aging-pipeline", rendered)
+
+            # 3) Compile title_page.docx with real Pandoc build_docx (external_hyperlinks=False) and verify!
+            tp_docx = proj / "08_submission/bundle/title_page.docx"
+            with mock.patch.dict(os.environ, {"MEDPAPER_PROJECT": str(proj)}):
+                rc_tp = build_docx.main([
+                    "build",
+                    "--kind", "title_page",
+                    "--input", str(tp_md),
+                    "--style-config", str(style_path),
+                    "--output", str(tp_docx),
+                ])
+            self.assertEqual(rc_tp, 0)
+
+            # Build anonymous double-blind manuscript.docx
+            ms_docx = proj / "08_submission/bundle/manuscript.docx"
+            doc_ms = Document()
+            doc_ms.add_heading("Prospective Biomarker Trajectories and Functional Aging Outcomes in Older Adults", level=1)
+            doc_ms.add_heading("Abstract", level=1)
+            doc_ms.add_paragraph("Anonymous double-blind abstract.")
+            doc_ms.core_properties.author = ""
+            doc_ms.core_properties.last_modified_by = ""
+            doc_ms.save(ms_docx)
+
+            atomic_json(proj / "08_submission/bundle/manifest.json", {
+                "items": [
+                    {"role": "manuscript", "file": "08_submission/bundle/manuscript.docx", "upload": True},
+                    {"role": "title_page", "file": "08_submission/bundle/title_page.docx", "upload": True},
+                ]
+            })
+            self.assertEqual(authorblock.verify_author_placement(proj, "S23_package"), [])
+
+            # Verify admin_scrub scrubs numeric administrative lines inside sectioned title_page.md
+            scrubbed = journalspec.admin_scrub(rendered, proj, "08_submission/integration/title_page.md")
+            self.assertNotIn("17177", scrubbed)
+            self.assertNotIn("80000", scrubbed)
+            self.assertNotIn("11015", scrubbed)
+
+            # Negative guard: dropping a subsection from title_page.docx MUST fail verify_author_placement!
+            tampered_doc = Document(tp_docx)
+            for p in list(tampered_doc.paragraphs):
+                if "Code availability" in p.text:
+                    p._element.getparent().remove(p._element)
+            tampered_doc.save(tp_docx)
+            bad_tp = authorblock.verify_author_placement(proj, "S23_package")
+            self.assertTrue(any("diverges from single-source" in x for x in bad_tp), msg=bad_tp)
+
+    def test_30_same_round_created_files_archived_by_journal_switch_mark_and_scope(self):
+        """Universal Bug 20 verification: files newly created in an active round and then archived by a same-round journal-switch pass scope_problems, rework.py mark (--deleted-file & --auto-changed), and revision_rounds_closed, while unarchived fake deletions are rejected."""
+        import subprocess
+        from wfcore import determinism, journalcontext as jc, registry, revision
+        from wfcore.checks import Ctx, get as get_check, load_all
+        from wfcore.packagefreeze import _sha256
+        from wfcore.readiness import atomic_json
+        from wfcore.state import State
+
+        load_all()
+        pipe = registry.load()
+
+        with tempfile.TemporaryDirectory(prefix="medpaper_bug20_") as td:
+            proj = Path(td)
+            state = State(proj, ".wf").create("medpaper", "1.32.0", "S24_package_human_review")
+            state.data["current"] = "S24_package_human_review"
+            state.save()
+
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FRZ_30"})):
+                jc.begin(proj, {
+                    "journal": "Synthetic Geriatrics Journal Alpha",
+                    "issn": "1111-3333",
+                    "article_type": "Original Article",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://alpha-geriatrics.example.org/guide",
+                })
+
+            # Seed an OLD pre-round historical archive to prove pre-round archives remain strictly immutable!
+            old_hist_file = proj / "08_submission/journal_archives/Prior_Attempt_20260101_000000/cover_letter.md"
+            old_hist_file.parent.mkdir(parents=True, exist_ok=True)
+            old_hist_file.write_text("Immutable historical archive.", encoding="utf-8")
+
+            # Capture pre-R011 baseline BEFORE creating the new Graphical Abstract files!
+            initial_baseline = revision.snapshot(proj)
+            ga_png_rel = "08_submission/bundle/Graphical_Abstract.png"
+            ga_doc_rel = "08_submission/bundle/Graphical_Abstract_Legend.txt"
+            self.assertNotIn(ga_png_rel, initial_baseline)
+            self.assertNotIn(ga_doc_rel, initial_baseline)
+
+            # Item R011-01 creates two new Journal Alpha files not in initial_baseline
+            (proj / "08_submission/bundle").mkdir(parents=True, exist_ok=True)
+            (proj / ga_png_rel).write_bytes(b"PNG_GRAPHICAL_ABSTRACT_PAYLOAD")
+            (proj / ga_doc_rel).write_text("Graphical abstract summary caption.", encoding="utf-8")
+            ga_png_sha = _sha256(proj / ga_png_rel)
+
+            # Same round R011 is extended with R011-02 (journal-switch)
+            r011 = {
+                "schema_version": 2,
+                "round_id": "R011",
+                "status": "active",
+                "review_stage": "S24_package_human_review",
+                "earliest_stage": "S20_journal",
+                "baseline": initial_baseline,
+                "items": [
+                    {
+                        "id": "R011-01",
+                        "kind": "journal-figure-layout",
+                        "owning_stage": "S23_package",
+                        "change_type": "layout",
+                        "request": "Create graphical abstract files for Journal Alpha.",
+                        "affected_sources": [ga_png_rel, ga_doc_rel],
+                        "acceptance_criteria": ["Graphical abstract files formatted"],
+                        "status": "pending",
+                        "changed_files": [],
+                        "validated_by": [],
+                    },
+                    {
+                        "id": "R011-02",
+                        "kind": "journal-switch",
+                        "owning_stage": "S20_journal",
+                        "change_type": "administrative",
+                        "request": "Switch target submission to Journal Beta (no graphical abstract).",
+                        "affected_sources": ["08_submission/target_journal.json"],
+                        "acceptance_criteria": ["New journal context initialized"],
+                        "status": "pending",
+                        "changed_files": [],
+                        "validated_by": [],
+                    },
+                ],
+            }
+            revision.plan_scope(proj, pipe, r011)
+            atomic_json(proj / ".wf/revisions/R011.json", r011)
+            state = State(proj, ".wf").load()
+            state.data["active_revision_round"] = "R011"
+            state.save()
+
+            # Execute journal.py begin for Journal Beta -> moves ga_png_rel & ga_doc_rel into journal_archives/<Alpha_attempt>/
+            with mock.patch("wfcore.scientificfreeze.verify", return_value=(True, [], {"freeze_id": "SCI_FRZ_30"})):
+                beta_ctx = jc.begin(proj, {
+                    "journal": "Synthetic Public Health Journal Beta",
+                    "issn": "4444-6666",
+                    "article_type": "Original Article",
+                    "submission_stage": "initial",
+                    "guidelines_url": "https://beta-ph.example.org/guide",
+                })
+            self.assertFalse((proj / ga_png_rel).exists())
+            self.assertFalse((proj / ga_doc_rel).exists())
+            arch_dir = proj / str(beta_ctx["previous_archive"])
+            self.assertTrue((arch_dir / "bundle/Graphical_Abstract.png").is_file())
+
+            # 1) scope_problems MUST pass cleanly for same-round created + archived files!
+            self.assertEqual(revision.scope_problems(proj, r011), [])
+
+            # Negative guard A: tampering with pre-round historical archive MUST still fail scope_problems!
+            orig_hist = old_hist_file.read_text(encoding="utf-8")
+            old_hist_file.write_text("Tampered pre-round archive!", encoding="utf-8")
+            hist_probs = revision.scope_problems(proj, r011)
+            self.assertTrue(any("Prior_Attempt_20260101_000000" in p for p in hist_probs), msg=hist_probs)
+            old_hist_file.write_text(orig_hist, encoding="utf-8")
+            self.assertEqual(revision.scope_problems(proj, r011), [])
+
+            env = {**os.environ, "MEDPAPER_PROJECT": str(proj), "MEDPAPER_ROOT": str(ROOT), "PYTHONIOENCODING": "utf-8"}
+
+            # 2) Negative guard B: --deleted-file on a fabricated path that was neither in baseline nor archived MUST fail!
+            bad_mark = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "tools/rework.py"), "mark",
+                    "--project", str(proj),
+                    "--item", "R011-01",
+                    "--deleted-file", "08_submission/bundle/Fabricated_Never_Archived.png",
+                    "--deleted-file", ga_png_rel,
+                    "--deleted-file", ga_doc_rel,
+                    "--validated-by", "archive verification",
+                    "--summary", "Attempted bogus deletion receipt for non-existent unarchived file.",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(bad_mark.returncode, 0)
+
+            # 3) Explicit --deleted-file for same-round newly created files archived by journal-switch MUST succeed!
+            ok_mark_explicit = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "tools/rework.py"), "mark",
+                    "--project", str(proj),
+                    "--item", "R011-01",
+                    "--deleted-file", ga_png_rel,
+                    "--deleted-file", ga_doc_rel,
+                    "--validated-by", "journal.py begin archived prior attempt",
+                    "--summary", "Prior-journal graphical abstract files archived byte-identically during journal switch.",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(ok_mark_explicit.returncode, 0, msg=ok_mark_explicit.stdout + ok_mark_explicit.stderr)
+            saved_r011 = json.loads((proj / ".wf/revisions/R011.json").read_text(encoding="utf-8"))
+            c_rec = next(r for r in saved_r011["items"][0]["changed_files"] if r["path"] == ga_png_rel)
+            self.assertTrue(c_rec["deleted"])
+            self.assertEqual(c_rec["archived_sha256"], ga_png_sha)
+
+            # 4) --auto-changed MUST ALSO automatically detect and mark same-round archived affected_sources!
+            saved_r011["items"][0]["status"] = "pending"
+            saved_r011["items"][0]["changed_files"] = []
+            atomic_json(proj / ".wf/revisions/R011.json", saved_r011)
+            ok_mark_auto = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "tools/rework.py"), "mark",
+                    "--project", str(proj),
+                    "--item", "R011-01",
+                    "--auto-changed",
+                    "--validated-by", "journal.py begin archived prior attempt",
+                    "--summary", "Auto-detected same-round graphical abstract files archived by journal switch.",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(ok_mark_auto.returncode, 0, msg=ok_mark_auto.stdout + ok_mark_auto.stderr)
+
+            # Complete R011-02 and verify revision_rounds_closed passes cleanly!
+            saved_r011 = json.loads((proj / ".wf/revisions/R011.json").read_text(encoding="utf-8"))
+            saved_r011["items"][1].update({
+                "status": "done",
+                "validated_by": ["journal_profile_valid"],
+                "changed_files": [determinism.receipt(proj / "08_submission/target_journal.json", "08_submission/target_journal.json")],
+            })
+            files_now = revision.snapshot(proj)
+            allowed_set = set(saved_r011["allowed_files"])
+            saved_r011["validation"] = {
+                "ok": True,
+                "input_signature": "sig_r011",
+                "results": [{"check": "journal_profile_valid", "ok": True}],
+                "artifact_hashes": {
+                    rel: _sha256(proj / rel)
+                    for rel in files_now
+                    if revision.is_in_allowed_scope(rel, allowed_set) and not revision.renewable(rel)
+                },
+                "deleted_files": [],
+                "artifact_content": {},
+            }
+            saved_r011["status"] = "complete"
+            atomic_json(proj / ".wf/revisions/R011.json", saved_r011)
+            state = State(proj, ".wf").load()
+            state.data.pop("active_revision_round", None)
+            state.save()
+
+            s24_ctx = Ctx(pipe, State(proj, ".wf").load(), proj, pipe.stage("S24_package_human_review"), {})
+            closed_res = get_check("revision_rounds_closed")(s24_ctx)
+            self.assertTrue(closed_res.ok, msg=closed_res.detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
